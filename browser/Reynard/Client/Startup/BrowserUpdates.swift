@@ -22,8 +22,6 @@ final class BrowserUpdates: NSObject {
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let sideloadIPA = docs.appendingPathComponent("Muse.ipa")
         try? FileManager.default.removeItem(at: sideloadIPA)
-        
-        fetchUpdates()
     }
     
     private func fetchUpdates() {
