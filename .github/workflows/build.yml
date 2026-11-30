@@ -215,14 +215,19 @@ jobs:
           path: engine/firefox/obj-aarch64-apple-ios
           key: gecko-objdir-${{ matrix.variant }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
 
-      # Drop Gecko's continuously-changing profile logs before the partial
-      # save: tar fails with "file changed as we read it" if a
-      # profile_log_*.json is written mid-compression (this killed Claude
-      # run #15's partial save). The logs are diagnostics only; deleting
-      # them loses nothing the build needs.
-      - name: Drop changing Gecko logs before partial save
+      # Drop Gecko's continuously-changing profile logs and the llama.cpp
+      # build dir before the partial save: tar fails with "file changed as
+      # we read it" if a profile_log_*.json is written mid-compression
+      # (this killed Claude run #15's partial save) or if a file under
+      # third_party/llama.cpp changes mid-compression (this killed Claude
+      # run #18's and MuSe run #44's partial saves). The logs are
+      # diagnostics only and llama.cpp objects rebuild on resume; deleting
+      # them loses nothing the next attempt needs.
+      - name: Drop changing Gecko logs and llama.cpp before partial save
         if: ${{ always() && (steps.gecko_build.outcome == 'failure' || steps.gecko_build.outcome == 'cancelled') }}
-        run: find engine/firefox/obj-aarch64-apple-ios -name 'profile_log_*.json' -delete || true
+        run: |
+          find engine/firefox/obj-aarch64-apple-ios -name 'profile_log_*.json' -delete || true
+          rm -rf engine/firefox/obj-aarch64-apple-ios/third_party/llama.cpp || true
 
       # Bank progress when Build Gecko is cut short (step timeout or job
       # cap): without this, a cancelled run saved NOTHING and the next retry
