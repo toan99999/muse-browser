@@ -54,9 +54,10 @@ final class SettingsViewController: SettingsTableViewController {
         var hiddenSections: Set<Section> = []
         let unsandboxed = getEntitlementValue("com.apple.private.security.no-sandbox")
         
-        if !BrowserUpdates.shared.hasUpdate {
-            hiddenSections.insert(.updates)
-        }
+        // Muse: Updates section removed entirely — the fork must never offer
+        // stock Reynard updates (the 0.21.0 prompt still appeared on
+        // 2026-11-11 despite fetchUpdates() being disabled).
+        hiddenSections.insert(.updates)
         
         if unsandboxed {
             hiddenSections.insert(.jit)
