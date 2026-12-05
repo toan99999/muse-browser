@@ -248,6 +248,10 @@ public class GeckoSession {
         return window?.view()
     }
     
+    public func snapshot() -> UIImage? {
+        return window?.snapshot()
+    }
+    
     public func close() {
         contentDelegate = nil
         contentBlockingDelegate = nil
@@ -355,25 +359,6 @@ public class GeckoSession {
         }
         
         return window?.reloadWithHttpsOnlyException(pageURI: error.pageURI) == true
-    }
-    
-    // MARK: - Image Loading
-    
-    @MainActor
-    public func fetchImageData(from url: URL) async throws -> Data {
-        guard isOpen() else {
-            throw GeckoHandlerError("Session is closed")
-        }
-        
-        let response = try await dispatcher.query(
-            type: "GeckoView:FetchImage",
-            message: ["url": url.absoluteString]
-        )
-        guard let base64 = response as? String,
-              let data = Data(base64Encoded: base64) else {
-            throw GeckoHandlerError("Invalid image response")
-        }
-        return data
     }
     
     // MARK: - Find in Page
@@ -506,6 +491,15 @@ public class GeckoSession {
     
     public func setFocused(_ focused: Bool) {
         dispatcher.dispatch(type: "GeckoView:SetFocused", message: ["focused": focused])
+    }
+    
+    public func setPriorityHint(_ highPriority: Bool) {
+        dispatcher.dispatch(type: "GeckoView:SetPriorityHint", message: ["priorityHint": highPriority])
+    }
+    
+    public func containsFormData() async throws -> Bool {
+        let response = try await dispatcher.query(type: "GeckoView:ContainsFormData")
+        return PayloadValue.bool(response) == true
     }
     
     public func flushSessionState() {
