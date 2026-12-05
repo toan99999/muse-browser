@@ -29,7 +29,7 @@ final class JITController {
         getEntitlementValue("com.apple.private.security.no-sandbox")
     }
     
-    func startBackgroundAudioIfNeeded() {
+    @objc private func startBackgroundAudio() {
         guard !usePtraceJIT(),
               Prefs.JITSettings.isJITEnabled,
               hasTXMSupport(),
@@ -41,6 +41,13 @@ final class JITController {
     }
     
     func start() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(startBackgroundAudio),
+            name: UIApplication.didFinishLaunchingNotification,
+            object: nil
+        )
+        
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handleApplicationDidBecomeActive),
@@ -219,12 +226,12 @@ final class JITController {
     }
     
     private func handleJITFailure(error: NSError) {
+        activateJITLessMode()
         DispatchQueue.main.async {
             guard !self.hasHandledFailure else {
                 return
             }
             self.hasHandledFailure = true
-            BackgroundAudioManager.shared.stop()
             self.presentEnablementFailureScreen(
                 error: error,
                 showsErrorDetails: error.code != Int(ETIMEDOUT)
@@ -265,10 +272,7 @@ final class JITController {
             showsErrorDetails: showsErrorDetails,
             titleText: NSLocalizedString("Failed to enable JIT", comment: ""),
             messageText: messageText,
-            actionButtonTitle: NSLocalizedString("Activate JIT-Less Mode", comment: ""),
-            onPrimaryAction: { [weak self] in
-                self?.activateJITLessMode()
-            }
+            actionButtonTitle: NSLocalizedString("Activate JIT-Less Mode", comment: "")
         )
         viewController.modalPresentationStyle = .pageSheet
         viewController.modalTransitionStyle = .coverVertical
@@ -328,7 +332,10 @@ final class JITController {
         }
         
         isJITLessModeActive = true
-        BackgroundAudioManager.shared.stop()
+        if hasTXMSupport() {
+            KillContentProcesses()
+        }
+        
         attachQueue.async {
             self.cancelAllPreflightWatchdogs()
             self.attachedPIDs.removeAll()
@@ -336,6 +343,7 @@ final class JITController {
         }
         
         DispatchQueue.main.async {
+            BackgroundAudioManager.shared.stop()
             NotificationCenter.default.post(name: .jitlessModeDidActivate, object: nil)
         }
     }
@@ -377,13 +385,13 @@ final class JITController {
             ReportJITStatusForChild(pid, false, newJITRuntimeInfo())
         }
         
+        activateJITLessMode()
         DispatchQueue.main.async {
             guard !self.hasHandledFailure else {
                 return
             }
             
             self.hasHandledFailure = true
-            BackgroundAudioManager.shared.stop()
             self.presentEnablementFailureScreen(error: NSError(domain: "Reynard.JIT", code: Int(ETIMEDOUT), userInfo: nil), showsErrorDetails: false)
         }
     }
