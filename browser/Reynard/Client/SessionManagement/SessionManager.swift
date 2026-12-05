@@ -12,7 +12,6 @@ import UIKit
 final class SessionManager {
     struct SessionHandoff {
         let pageBackgroundColor: UIColor?
-        let externalResponseReferenceCount: Int?
         let websiteModeOverrides: [String: Bool]?
     }
     
@@ -23,15 +22,11 @@ final class SessionManager {
     let trackingProtection: TrackingProtectionManager
     
     private var sessionsRequestedActive: [ObjectIdentifier: GeckoSession] = [:]
+    private var formDataPriorityTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var pageBackgroundColors: [ObjectIdentifier: UIColor] = [:]
     private var isApplicationForeground = true
     private(set) var isApplicationActive = true
     private var sessionStateBackgroundTask = UIBackgroundTaskIdentifier.invalid
-    private var externalResponseReferenceCounts: [ObjectIdentifier: Int] = [:]
-    private var deferredExternalResponseCleanups: [ObjectIdentifier: (
-        session: GeckoSession,
-        perform: (SessionManager) -> Void
-    )] = [:]
     
     var isForeground: Bool {
         return isApplicationForeground
@@ -108,18 +103,46 @@ final class SessionManager {
         guard session.isOpen() else {
             return
         }
+        formDataPriorityTasks.removeValue(forKey: ObjectIdentifier(session))?.cancel()
         sessionsRequestedActive[ObjectIdentifier(session)] = session
         session.setActive(isApplicationForeground)
         session.setFocused(true)
     }
     
     func deactivate(_ session: GeckoSession) {
-        sessionsRequestedActive.removeValue(forKey: ObjectIdentifier(session))
+        let wasActive = sessionsRequestedActive.removeValue(forKey: ObjectIdentifier(session)) != nil
         guard session.isOpen() else {
             return
         }
         session.setFocused(false)
         session.setActive(false)
+        
+        if wasActive {
+            prioritizeIfContainsFormData(session)
+        }
+    }
+    
+    private func prioritizeIfContainsFormData(_ session: GeckoSession) {
+        let identifier = ObjectIdentifier(session)
+        formDataPriorityTasks[identifier]?.cancel()
+        formDataPriorityTasks[identifier] = Task { @MainActor [weak self, weak session] in
+            guard let session,
+                  !Task.isCancelled,
+                  let containsFormData = try? await session.containsFormData(),
+                  !Task.isCancelled else {
+                return
+            }
+            
+            session.setPriorityHint(containsFormData)
+            if containsFormData {
+                try? await Task.sleep(nanoseconds: 180_000_000_000)
+                guard !Task.isCancelled else {
+                    return
+                }
+                session.setPriorityHint(false)
+            }
+            self?.formDataPriorityTasks.removeValue(forKey: identifier)
+        }
     }
     
     func detach(_ session: GeckoSession, forTab tabID: UUID) -> SessionHandoff {
@@ -129,7 +152,6 @@ final class SessionManager {
         
         return SessionHandoff(
             pageBackgroundColor: pageBackgroundColors.removeValue(forKey: identifier),
-            externalResponseReferenceCount: externalResponseReferenceCounts.removeValue(forKey: identifier),
             websiteModeOverrides: sessionSettings.websiteMode.takeWebsiteOverrides(for: tabID)
         )
     }
@@ -142,7 +164,6 @@ final class SessionManager {
     ) {
         let identifier = ObjectIdentifier(session)
         pageBackgroundColors[identifier] = handoff.pageBackgroundColor
-        externalResponseReferenceCounts[identifier] = handoff.externalResponseReferenceCount
         sessionSettings.websiteMode.restoreWebsiteOverrides(handoff.websiteModeOverrides, for: tabID)
         bindDelegates(to: session, delegates: delegates)
         
@@ -210,99 +231,23 @@ final class SessionManager {
         sessionStateBackgroundTask = .invalid
     }
     
-    // MARK: - External Responses
-    
-    private func keepSessionActiveForExternalResponse(_ session: GeckoSession) {
-        guard session.isOpen() else {
-            return
-        }
-        sessionsRequestedActive[ObjectIdentifier(session)] = session
-        session.setActive(isApplicationForeground)
-        session.setFocused(false)
-    }
-    
-    func retainExternalResponse(for session: GeckoSession) {
-        let identifier = ObjectIdentifier(session)
-        externalResponseReferenceCounts[identifier, default: 0] += 1
-    }
-    
-    func releaseExternalResponse(for session: GeckoSession) {
-        let identifier = ObjectIdentifier(session)
-        guard let count = externalResponseReferenceCounts[identifier] else {
-            return
-        }
-        
-        if count > 1 {
-            externalResponseReferenceCounts[identifier] = count - 1
-            return
-        }
-        
-        externalResponseReferenceCounts.removeValue(forKey: identifier)
-        guard let cleanup = deferredExternalResponseCleanups.removeValue(forKey: identifier) else {
-            return
-        }
-        
-        scheduleSessionCleanup(for: cleanup.session, cleanup.perform)
-    }
-    
-    func clearExternalResponseRetention(for session: GeckoSession) {
-        let identifier = ObjectIdentifier(session)
-        externalResponseReferenceCounts.removeValue(forKey: identifier)
-        deferredExternalResponseCleanups.removeValue(forKey: identifier)
-    }
-    
     // MARK: - Session Cleanup
     
     func close(_ session: GeckoSession) {
-        scheduleSessionCleanup(for: session) { manager in
-            manager.closeImmediately(session)
-        }
-    }
-    
-    func discard(_ session: GeckoSession, forTab tabID: UUID, keepingHistory: Bool = false) {
-        scheduleSessionCleanup(for: session) { manager in
-            manager.discardImmediately(
-                session,
-                forTab: tabID,
-                keepingHistory: keepingHistory
-            )
-        }
-    }
-    
-    private func scheduleSessionCleanup(
-        for session: GeckoSession,
-        _ perform: @escaping (SessionManager) -> Void
-    ) {
-        let identifier = ObjectIdentifier(session)
-        if externalResponseReferenceCounts[identifier] != nil {
-            if deferredExternalResponseCleanups[identifier] == nil {
-                deferredExternalResponseCleanups[identifier] = (session, perform)
-            }
-            keepSessionActiveForExternalResponse(session)
-            return
-        }
-        
-        perform(self)
-    }
-    
-    private func closeImmediately(_ session: GeckoSession) {
         deactivate(session)
+        formDataPriorityTasks.removeValue(forKey: ObjectIdentifier(session))?.cancel()
         trackingProtection.removeSession(session)
         permissionStore.removePrivateActions(for: session)
         pageBackgroundColors.removeValue(forKey: ObjectIdentifier(session))
         session.close()
     }
     
-    private func discardImmediately(
-        _ session: GeckoSession,
-        forTab tabID: UUID,
-        keepingHistory: Bool
-    ) {
+    func discard(_ session: GeckoSession, forTab tabID: UUID, keepingHistory: Bool = false) {
         sessionSettings.websiteMode.clearWebsiteOverrides(for: tabID)
         if !keepingHistory {
             NavigationHistoryStore.shared.removeThumbnails(for: tabID)
         }
-        closeImmediately(session)
+        close(session)
     }
     
     // MARK: - Page Background Color
