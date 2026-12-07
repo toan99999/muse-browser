@@ -1,0 +1,149 @@
+name: Publish Prebuilt Engine
+
+# B.1 — Workflow publish chuyên biệt (GPT ưu tiên): chỉ workflow này mới có
+# contents: write, và chỉ chạy từ nguồn mã tin cậy (manual dispatch).
+# Các build app thường (build-muse.yml / build.yml) vẫn chỉ có contents: read.
+# Chạy từ Actions tab -> Publish Prebuilt Engine -> Run workflow, SAU KHI
+# một run build Gecko vừa xong với exact objdir cache hit (ví dụ run #81).
+# KHÔNG chạy workflow này trong lúc một build Gecko đang chạy.
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Engine variant to export (standard or nojemalloc)
+        required: false
+        default: standard
+        type: choice
+        options:
+          - standard
+          - nojemalloc
+      build_args:
+        description: Build args used for this variant (must match the build that produced the objdir)
+        required: false
+        default: '--use-sccache --auto-clobber'
+        type: string
+      checkout_ref:
+        description: Git ref to build from
+        required: false
+        default: main
+        type: string
+
+# Quyền ghi CHỈ ở workflow publish chuyên biệt này (cấp workflow).
+# Lưu ý của GPT: permission đặt ở cấp workflow/job, không phải cấp step.
+# Reusable workflow không tự nâng quyền vượt caller, nên KHÔNG đặt
+# contents: write trong build.yml — publish tách riêng tại đây.
+permissions:
+  contents: write
+
+jobs:
+  publish-engine:
+    name: Export and publish prebuilt engine
+    runs-on: macos-26
+    env:
+      VARIANT: ${{ inputs.variant }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          fetch-depth: 0
+          submodules: false
+
+      - name: Set up latest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.6'
+
+      - name: Install build dependencies
+        run: |
+          brew install python@3.12 lld cbindgen llvm
+          echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize submodules
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive support/idevice
+          git submodule update --init --depth 1 engine/firefox
+
+      - name: Update Gecko source
+        run: ./tools/development/update-gecko.sh
+
+      - name: Apply Gecko patches
+        run: ./tools/development/apply-patches.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Hash Rust toolchain for cache
+        id: rust_toolchain
+        run: echo "hash=$(rustc -Vv | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Gecko dependency cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.mozbuild
+          key: buildcache-gecko-deps-${{ env.VARIANT }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}
+
+      # ĐIỀU KIỆN BẮT BUỘC (GPT): chỉ export khi restore EXACT key thành
+      # công (cache-hit=true). Partial cache (restore-keys fallback) báo
+      # cache-hit=false -> fail ngay, không export engine dở dang.
+      - name: Restore Gecko objdir cache (exact only)
+        id: gecko_objdir
+        uses: actions/cache/restore@v4
+        with:
+          path: engine/firefox/obj-aarch64-apple-ios
+          key: gecko-objdir-${{ env.VARIANT }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
+
+      - name: Verify exact objdir cache hit
+        if: steps.gecko_objdir.outputs.cache-hit != 'true'
+        run: |
+          echo "ERROR: no EXACT objdir cache hit for variant $VARIANT." >&2
+          echo "Refusing to export: the objdir may be a partial cache or a fresh tree." >&2
+          echo "Run a full Gecko build first, then re-run this workflow." >&2
+          exit 1
+
+      # export-engine.sh tự kiểm tra thêm: XUL + ErrorList.h, đối chiếu
+      # Gecko commit/patch set/cấu hình/toolchain, tính lại ENGINE_ID.
+      - name: Export prebuilt engine
+        id: export
+        run: |
+          ./tools/release/export-engine.sh \
+            --objdir engine/firefox/obj-aarch64-apple-ios \
+            --variant "$VARIANT" \
+            --build-args "${{ inputs.build_args }}" \
+            --out-dir dist/engine-export
+          ENGINE_ID="$(python3 -c "import json; print(json.load(open('dist/engine-export/manifest.json'))['engine_id'])")"
+          echo "engine_id=$ENGINE_ID" >> "$GITHUB_OUTPUT"
+          echo "ENGINE_ID=$ENGINE_ID"
+
+      # Published Pre-release, tag riêng theo ENGINE_ID (GPT). Draft KHÔNG
+      # dùng làm nơi phân phối (ẩn với curl không xác thực). Tag/asset
+      # không ghi đè: nếu release đã tồn tại, gh release create fail và
+      # workflow dừng — không publish đè engine cũ. (Không gọi đây là lưu
+      # trữ miễn phí vĩnh viễn: vẫn phụ thuộc chính sách GitHub và repo.)
+      - name: Publish Pre-release engine-<ENGINE_ID>
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ENGINE_ID="${{ steps.export.outputs.engine_id }}"
+          if gh release view "engine-$ENGINE_ID" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "ERROR: release engine-$ENGINE_ID already exists — refusing to overwrite." >&2
+            exit 1
+          fi
+          gh release create "engine-$ENGINE_ID" \
+            --repo "${{ github.repository }}" \
+            --prerelease \
+            --title "Prebuilt Gecko engine $ENGINE_ID (variant: $VARIANT)" \
+            --notes "Prebuilt Gecko engine (unstripped) for MuSe 0.24.2, variant $VARIANT. ENGINE_ID fingerprint covers Gecko commit, patches, normalized mozconfig, build args and pinned toolchain. See manifest.json. Debug symbols in gecko-debug-$ENGINE_ID.tar.zst (unstripped XUL + UUID, not a dSYM)." \
+            "dist/engine-export/gecko-prebuilt-$ENGINE_ID.tar.zst" \
+            "dist/engine-export/gecko-prebuilt-$ENGINE_ID.tar.zst.sha256" \
+            "dist/engine-export/gecko-debug-$ENGINE_ID.tar.zst" \
+            "dist/engine-export/gecko-debug-$ENGINE_ID.tar.zst.sha256" \
+            "dist/engine-export/manifest.json"
