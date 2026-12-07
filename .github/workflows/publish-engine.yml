@@ -109,6 +109,12 @@ jobs:
           echo "Run a full Gecko build first, then re-run this workflow." >&2
           exit 1
 
+      # File upload qua giao diện web GitHub không giữ bit +x (mode 100644)
+      # nên export-engine.sh không chạy được bằng ./... — cấp quyền tại đây.
+      # (Lỗi publish #1 run 47732167093: Permission denied.)
+      - name: Make export script executable
+        run: chmod +x tools/release/export-engine.sh
+
       # export-engine.sh tự kiểm tra thêm: XUL + ErrorList.h, đối chiếu
       # Gecko commit/patch set/cấu hình/toolchain, tính lại ENGINE_ID.
       - name: Export prebuilt engine
