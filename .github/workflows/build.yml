@@ -27,17 +27,44 @@ on:
         required: false
         default: true
         type: boolean
+      build_omnijar:
+        description: "B.6 trial (opt-in): stage omni.ja from the engine and copy it into the app"
+        required: false
+        default: false
+        type: boolean
+      build_mode:
+        description: "Build mode: auto (try prebuilt, fall back to full Gecko build), app-only (require a verified prebuilt; fail instead of falling back), engine-only (compile/resume the engine; skip app packaging)"
+        required: false
+        default: auto
+        type: string
+      engine_source_repo:
+        description: "T3-X: repository holding the prebuilt engine release (e.g. toan99999/muse-browser). Empty = this repository."
+        required: false
+        default: ''
+        type: string
 
+# B.1 (GPT): workflow này giữ contents: read. Reusable workflow không tự
+# nâng quyền GITHUB_TOKEN vượt quyền caller cấp, nên chỉ thêm
+# contents: write vào job trong này là KHÔNG đủ để publish release.
+# Publish prebuilt engine nằm ở workflow chuyên biệt
+# .github/workflows/publish-engine.yml (permissions: contents: write).
 permissions:
   contents: read
 
 jobs:
-  prepare:
-    name: Select build variants
+  # P2 (GPT vong 2 hang 8 + Gemini): gop prepare + resolve-engine thanh
+  # MOT job Ubuntu duy nhat — truoc day 2 job xin 2 runner Ubuntu chi de
+  # tao matrix roi tinh fingerprint. Outputs: matrix, should_build,
+  # engine_map {variant: {engine_id, prebuilt_found}}.
+  resolve:
+    name: Resolve engine
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       should_build: ${{ steps.matrix.outputs.should_build }}
+      engine_map: ${{ steps.fingerprint.outputs.engine_map }}
+      engine_source_repo: ${{ steps.fingerprint.outputs.engine_source_repo }}
+      checkout_sha: ${{ steps.checkout.outputs.checkout_sha }}
     steps:
       - name: Select matrix
         id: matrix
@@ -74,26 +101,125 @@ jobs:
             core.setOutput('matrix', JSON.stringify({ include: variants }));
             core.setOutput('should_build', String(variants.length > 0));
 
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_ref }}
+          fetch-depth: 1
+          submodules: false
+
+      # U07: pin the exact commit resolved here; both macOS jobs check out
+      # this SHA instead of the (possibly moving) input ref.
+      - name: Record resolved checkout SHA
+        id: checkout
+        run: echo "checkout_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # B.2 — ENGINE_ID = sha256 cua:
+      #   - Gecko HEAD commit (resolve tu tag trong engine/release.txt qua
+      #     git ls-remote len mozilla-firefox/firefox)
+      #   - hash noi dung patches/** (moi file, xep theo ten)
+      #   - mozconfig da chuan hoa (cac dong ac_add_options trong
+      #     tools/development/build-gecko.sh + matrix.build_args tung variant)
+      #   - toolchain da PIN: xcode-26.6 / macos-26 / rust stable channel
+      #   - release tag (engine/release.txt)
+      # GIOI HAN DA BIET: job nay chay tren ubuntu-latest nen KHONG do duoc
+      # phien ban rustc/clang hieu dung tren runner macOS; fingerprint dung
+      # toolchain PIN thay cho version thuc. Bu lai, export-engine.sh ghi
+      # rustc/clang/xcode thuc vao manifest.json, va job build ben duoi doi
+      # chieu manifest voi toolchain local — lech thi bo prebuilt, fallback
+      # ve objdir/mach build. P2 them: kiem tra Published Pre-release
+      # engine-<ENGINE_ID> co ton tai khong (gh release view + GH_TOKEN) de
+      # job build biet duong app-only co di duoc khong.
+      - name: Compute ENGINE_ID per variant and check prebuilt release
+        id: fingerprint
+        if: ${{ steps.matrix.outputs.should_build == 'true' }}
+        env:
+          MATRIX_JSON: ${{ steps.matrix.outputs.matrix }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENGINE_SOURCE_REPO_INPUT: ${{ inputs.engine_source_repo }}
+        run: |
+          set -euo pipefail
+          ENGINE_SOURCE_REPO="${ENGINE_SOURCE_REPO_INPUT:-}"
+          if [ -z "$ENGINE_SOURCE_REPO" ]; then
+            ENGINE_SOURCE_REPO="${{ github.repository }}"
+          fi
+          echo "engine_source_repo=$ENGINE_SOURCE_REPO"
+          echo "engine_source_repo=$ENGINE_SOURCE_REPO" >> "$GITHUB_OUTPUT"
+          RELEASE_TAG="$(tr -d '\000\r' < engine/release.txt | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "engine/release.txt is empty" >&2
+            exit 1
+          fi
+          # Gecko HEAD commit của tag (không checkout engine/firefox).
+          GECKO_COMMIT="$(git ls-remote https://github.com/mozilla-firefox/firefox "refs/tags/${RELEASE_TAG}^{}" | cut -f1)"
+          if [ -z "$GECKO_COMMIT" ]; then
+            GECKO_COMMIT="$(git ls-remote https://github.com/mozilla-firefox/firefox "refs/tags/${RELEASE_TAG}" | cut -f1)"
+          fi
+          if [ -z "$GECKO_COMMIT" ]; then
+            echo "Cannot resolve tag $RELEASE_TAG via ls-remote" >&2
+            exit 1
+          fi
+          PATCH_HASH="$(find patches -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1)"
+          # mozconfig chuẩn hóa: chỉ các dòng ac_add_options trong build-gecko.sh.
+          MOZCONFIG_NORM="$(grep -o 'ac_add_options --[^"]*' tools/development/build-gecko.sh | LC_ALL=C sort | tr '\n' ';')"
+          TOOLCHAIN_PIN="xcode-26.6/macos-26/rust-stable"
+          echo "release_tag=$RELEASE_TAG gecko_commit=$GECKO_COMMIT"
+          echo "patches=$PATCH_HASH"
+          # Một ENGINE_ID riêng cho từng variant (build_args khác nhau đổi engine).
+          echo "$MATRIX_JSON" | jq -r '.include[] | "\(.variant)\t\(.build_args)"' > /tmp/variants.tsv
+          : > /tmp/engine_map.txt
+          while IFS="$(printf '\t')" read -r variant build_args; do
+            fingerprint="$(printf 'gecko-commit=%s\npatches-sha256=%s\nmozconfig-normalized=%s build_args=%s\ntoolchain=%s\nrelease-tag=%s\n' "$GECKO_COMMIT" "$PATCH_HASH" "$MOZCONFIG_NORM" "$build_args" "$TOOLCHAIN_PIN" "$RELEASE_TAG")"
+            id="$(printf '%s' "$fingerprint" | sha256sum | cut -d' ' -f1)"
+            if gh release view "engine-$id" --repo "$ENGINE_SOURCE_REPO" --json tagName >/dev/null 2>&1; then
+              found=true
+            else
+              found=false
+            fi
+            echo "$variant: engine_id=$id prebuilt_found=$found (source repo $ENGINE_SOURCE_REPO)"
+            printf '%s\t%s\t%s\n' "$variant" "$id" "$found" >> /tmp/engine_map.txt
+          done < /tmp/variants.tsv
+          ENGINE_MAP="$(jq -Rnc '[inputs | split("\t") | {(.[0]): {engine_id: .[1], prebuilt_found: (.[2] == "true")}}] | add' /tmp/engine_map.txt)"
+          echo "engine_map=$ENGINE_MAP"
+          echo "engine_map=$ENGINE_MAP" >> "$GITHUB_OUTPUT"
+
+  # Duong engine/auto: chi chay khi KHONG phai app-only. Giua cac lan
+  # chay cua job nay (ke ca keep-warm) chi mot job duoc ghi cache engine
+  # trong repo (ngan va cham keep-warm/build nhu MuSe #82). Khoa theo REPO
+  # (khong theo variant): 2 variant chung quota cache 10 GB nen khong cho
+  # 2 full build cung repo chay song song (GPT vong 2 hang 2).
+  # cancel-in-progress: false = xep hang/cho, KHONG BAO GIO huy build dang
+  # chay; queue: max (GitHub Docs, co tu 05/2026) giu toi da 100 job/run
+  # pending trong nhom thay vi chi 1 nhu mac dinh — trial dispatch lien
+  # tiep khong bi huy job pending o giua. Job app-only tach rieng ben duoi
+  # (khong khoa) vi no tuyet doi khong ghi cache engine.
   build:
-    needs: prepare
-    if: ${{ needs.prepare.outputs.should_build == 'true' }}
+    needs: [resolve]
+    if: ${{ needs.resolve.outputs.should_build == 'true' && inputs.build_mode != 'app-only' }}
     name: "${{ matrix.variant == 'standard' && 'Build Standard / TrollStore' || 'Build Jailbroken' }}"
     runs-on: macos-26
+    concurrency:
+      group: gecko-engine-writer-${{ github.repository }}
+      cancel-in-progress: false
+      queue: max
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     env:
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_VERSION: ${{ matrix.sccache_namespace }}
       # If the sccache backend blips mid-build, fall back to the local
       # compiler instead of failing a multi-hour build.
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+      ENGINE_ID: ${{ fromJSON(needs.resolve.outputs.engine_map)[matrix.variant].engine_id }}
+      PREBUILT_FOUND: ${{ fromJSON(needs.resolve.outputs.engine_map)[matrix.variant].prebuilt_found }}
+      ENGINE_SOURCE_REPO: ${{ needs.resolve.outputs.engine_source_repo }}
 
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.checkout_ref }}
+          ref: ${{ needs.resolve.outputs.checkout_sha }}
           fetch-depth: 0
           submodules: false
 
@@ -102,25 +228,20 @@ jobs:
         with:
           xcode-version: '26.6'
 
-      - name: Install build dependencies
-        run: |
-          brew install python@3.12 lld cbindgen llvm
-          echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+      # U01: pin the Xcode version in the idevice cache key (the toolchain
+      # in the key must match the runner that built the .a).
+      - name: Record Xcode version for cache keys
+        id: xcode_version
+        run: echo "version=$(xcodebuild -version | head -n 1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
 
-      - name: Initialize submodules
-        run: |
-          git submodule sync --recursive
-          git submodule update --init --recursive support/idevice
-          git submodule update --init --depth 1 engine/firefox
-
-      - name: Update Gecko source
-        run: ./tools/development/update-gecko.sh
-
-      - name: Apply Gecko patches
-        run: ./tools/development/apply-patches.sh
-
+      # U08: Rust is installed BEFORE prebuilt verification — the rustc check in "Try prebuilt engine" must read this toolchain,
+      # not whatever rustc happens to be on PATH (or none at all).
+      # P2: GIU NGUYEN khong gate (co chu y). Rust can cho build Gecko (khi
+      # prebuilt miss) VA cho hash key cua cache idevice/deps/objdir — ma
+      # cac buoc restore cache chay TRUOC buoc kiem tra .a, nen khong the
+      # gate cai dat theo ket qua kiem tra. Chi phi ~0,1 phut theo A.2.
+      # Cai ton 2,2-2,9 phut la `cargo build` trong build-idevice.sh, buoc
+      # do DA gate theo .a (xem "Build idevice support library").
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -130,7 +251,174 @@ jobs:
         id: rust_toolchain
         run: echo "hash=$(rustc -Vv | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
+      # B.2 — Thử dùng prebuilt engine khớp ENGINE_ID. Tải từ Published
+      # Pre-release tag engine-<ENGINE_ID> (public, chỉ cần contents: read).
+      # Kiểm tra theo thứ tự: checksum detached của tarball -> giải nén ->
+      # manifest.json: ENGINE_ID khớp, toolchain (rustc/clang) khớp local.
+      # P2: buoc nay doi len NGAY SAU Xcode (truoc brew; sau Rust theo U08) de cac buoc
+      # nang gate duoc theo ket qua prebuilt. GH_TOKEN bat buoc (publish
+      # workflow da lam vay; duong download nay chua tung chay tren CI).
+      # --repo lay tu ENGINE_SOURCE_REPO (mac dinh repo hien tai; T3-X truyen
+      # toan99999/muse-browser tu caller). Giai nen bang `tar -xf` thuan
+      # (libarchive macOS tu nhan .tar.zst) thay cho unzstd — unzstd chi co
+      # nho brew llvm, ma buoc brew nay da bi gate o duong app-only.
+      # build_mode=auto: bat ky buoc nao fail -> prebuilt=false, fallback tu
+      # dong ve objdir/mach build ben duoi (khong fail job). Prebuilt chi
+      # chua dist/ + default-theme/ + mozpack-tools/ — KHONG thay the objdir
+      # cho incremental build. build_mode=engine-only: bo qua han buoc nay.
+      - name: Try prebuilt engine
+        id: prebuilt
+        if: inputs.build_mode != 'engine-only'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+          echo "Prebuilt source: repo=$ENGINE_SOURCE_REPO tag=engine-$ENGINE_ID"
+          PREBUILT_DIR="$PWD/engine/prebuilt/gecko-prebuilt-$ENGINE_ID"
+          mkdir -p engine/prebuilt
+          gh release download "engine-$ENGINE_ID" \
+            --repo "$ENGINE_SOURCE_REPO" \
+            --pattern "gecko-prebuilt-$ENGINE_ID.tar.zst" \
+            --pattern "gecko-prebuilt-$ENGINE_ID.tar.zst.sha256" \
+            --pattern "manifest.json" \
+            --dir engine/prebuilt
+          if [ $? -ne 0 ]; then
+            echo "No prebuilt release for ENGINE_ID=$ENGINE_ID in $ENGINE_SOURCE_REPO — falling back to objdir/mach build."
+            exit 0
+          fi
+          cd engine/prebuilt
+          if ! shasum -a 256 -c "gecko-prebuilt-$ENGINE_ID.tar.zst.sha256"; then
+            echo "::warning::Prebuilt tarball checksum mismatch — discarding prebuilt."
+            exit 0
+          fi
+          mkdir -p "gecko-prebuilt-$ENGINE_ID"
+          tar -xf "gecko-prebuilt-$ENGINE_ID.tar.zst" -C "gecko-prebuilt-$ENGINE_ID" --strip-components=1
+          if [ $? -ne 0 ]; then
+            echo "::warning::Prebuilt tarball extraction failed — discarding prebuilt."
+            exit 0
+          fi
+          # manifest.json nằm trong tarball: đối chiếu ENGINE_ID + toolchain.
+          MANIFEST_ENGINE_ID="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json'))['engine_id'])" 2>/dev/null)"
+          if [ "$MANIFEST_ENGINE_ID" != "$ENGINE_ID" ]; then
+            echo "::warning::Prebuilt manifest ENGINE_ID ($MANIFEST_ENGINE_ID) != resolved ($ENGINE_ID) — discarding prebuilt."
+            exit 0
+          fi
+          MANIFEST_RUSTC="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json'))['toolchain'].get('rustc',''))" 2>/dev/null)"
+          LOCAL_RUSTC="$(rustc --version)"
+          if [ -n "$MANIFEST_RUSTC" ] && [ "$MANIFEST_RUSTC" != "$LOCAL_RUSTC" ]; then
+            echo "::warning::Prebuilt rustc ($MANIFEST_RUSTC) != local ($LOCAL_RUSTC) — discarding prebuilt."
+            exit 0
+          fi
+          # Kiểm tra nội dung tối thiểu: XUL + ErrorList.h (bài học run #5).
+          if [ ! -f "gecko-prebuilt-$ENGINE_ID/dist/bin/XUL" ]; then
+            echo "::warning::Prebuilt missing dist/bin/XUL — discarding prebuilt."
+            exit 0
+          fi
+          if ! find "gecko-prebuilt-$ENGINE_ID/dist/include" -name 'ErrorList.h' -print -quit | grep -q .; then
+            echo "::warning::Prebuilt missing ErrorList.h under dist/include — discarding prebuilt."
+            exit 0
+          fi
+          # U08: log the real tarball digest, then verify the files the app
+          # build/packaging actually consumes: default-theme (at
+          # ${GECKO_DIST}/../default-theme), dylibs, arm64 XUL, no broken
+          # symlinks, and the manifest variant.
+          echo "Prebuilt tarball sha256: $(shasum -a 256 "gecko-prebuilt-$ENGINE_ID.tar.zst" | cut -d' ' -f1)"
+          if [ ! -d "gecko-prebuilt-$ENGINE_ID/default-theme" ] || [ -z "$(ls -A "gecko-prebuilt-$ENGINE_ID/default-theme" 2>/dev/null)" ]; then
+            echo "::warning::Prebuilt missing default-theme at gecko-prebuilt-$ENGINE_ID/default-theme — discarding prebuilt."
+            exit 0
+          fi
+          if ! ls "gecko-prebuilt-$ENGINE_ID/dist/bin/"*.dylib >/dev/null 2>&1; then
+            echo "::warning::Prebuilt has no dylibs under dist/bin — discarding prebuilt."
+            exit 0
+          fi
+          MANIFEST_VARIANT="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json')).get('variant',''))" 2>/dev/null)"
+          if [ "$MANIFEST_VARIANT" != "${{ matrix.variant }}" ]; then
+            echo "::warning::Prebuilt manifest variant ($MANIFEST_VARIANT) != matrix variant (${{ matrix.variant }}) — discarding prebuilt."
+            exit 0
+          fi
+          MANIFEST_MOZCONFIG="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json')).get('mozconfig_normalized',''))" 2>/dev/null)"
+          case "$MANIFEST_MOZCONFIG" in
+            *--enable-application=mobile/ios*) ;;
+            *)
+              echo "::warning::Prebuilt manifest mozconfig does not declare --enable-application=mobile/ios — discarding prebuilt."
+              exit 0
+              ;;
+          esac
+          if ! lipo -archs "gecko-prebuilt-$ENGINE_ID/dist/bin/XUL" 2>/dev/null | grep -qw arm64; then
+            echo "::warning::Prebuilt XUL is not arm64 — discarding prebuilt."
+            exit 0
+          fi
+          # U08 (bo sung review2): arm64 chi chung minh slice, khong chung
+          # minh target iOS device (macOS Apple Silicon / simulator cung
+          # arm64). Manifest khong co truong target rieng; kiem tra truc tiep
+          # tren XUL: LC_BUILD_VERSION platform 2 = iOS device (7 = simulator,
+          # 1 = macOS). otool co san cung lipo (cctools); vtool la fallback.
+          # vtool tra ten (IOS) thay vi so (2) nen chap nhan ca "2" va "IOS".
+          # `|| true` de lenh thay the that bai khong abort step (set -e o
+          # job app-only).
+          XUL_PLATFORM="$(otool -arch arm64 -l "gecko-prebuilt-$ENGINE_ID/dist/bin/XUL" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f && /platform/{print $2; exit}' || true)"
+          if [ -z "$XUL_PLATFORM" ]; then
+            XUL_PLATFORM="$(xcrun vtool -arch arm64 -show-build "gecko-prebuilt-$ENGINE_ID/dist/bin/XUL" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f && /platform/{print $2; exit}' || true)"
+          fi
+          if [ "$XUL_PLATFORM" != "2" ] && [ "$XUL_PLATFORM" != "IOS" ]; then
+            echo "::warning::Prebuilt XUL is not an iOS-device binary (LC_BUILD_VERSION platform=${XUL_PLATFORM:-unknown}, want 2) — discarding prebuilt."
+            exit 0
+          fi
+          if find "gecko-prebuilt-$ENGINE_ID/dist" -type l ! -exec test -e {} \; -print -quit | grep -q .; then
+            echo "::warning::Prebuilt dist contains broken symlinks — discarding prebuilt."
+            exit 0
+          fi
+          echo "Prebuilt engine OK: ENGINE_ID=$ENGINE_ID"
+          echo "GECKO_DIST=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
+          echo "GECKO_PREBUILT_DIR=$PREBUILT_DIR" >> "$GITHUB_ENV"
+          echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+
+      # P2 (GPT vong 2 hang 5): chi cai dependency cua ENGINE o day.
+      # brew llvm/lld/cbindgen/python chi phuc vu build Gecko — duong
+      # app-only (prebuilt hit) khong can, bo qua de tiet kiem ~0,7-0,8
+      # phut va tranh loi Homebrew. build-app.sh chi can xcodebuild/xcrun.
+      - name: Install build dependencies
+        if: steps.prebuilt.outputs.prebuilt != 'true'
+        run: |
+          brew install python@3.12 lld cbindgen llvm
+          echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+
+
+      # P2 (GPT vong 2 hang 4 + Gemini): tach khoi tao submodule idevice
+      # khoi submodule Gecko. Idevice init CHAY LUON (ke ca prebuilt hit):
+      # (1) build-idevice.sh can source neu cache miss; (2) hashFiles() cua
+      # idevice cache key can Cargo.lock/Cargo.toml ton tai — neu skip init
+      # thi key suy giam (thieu dau vao). Gecko init chi khi can build engine.
+      - name: Initialize idevice submodule
+        if: inputs.build_mode != 'engine-only'
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive support/idevice
+
+      # U01: pin the idevice submodule commit in the cache key.
+      - name: Record idevice submodule commit
+        id: idevice_commit
+        if: inputs.build_mode != 'engine-only'
+        run: echo "commit=$(git -C support/idevice rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Initialize Gecko submodule
+        if: steps.prebuilt.outputs.prebuilt != 'true'
+        run: |
+          git submodule update --init --depth 1 engine/firefox
+
+      - name: Update Gecko source
+        if: steps.prebuilt.outputs.prebuilt != 'true'
+        run: ./tools/development/update-gecko.sh
+
+      - name: Apply Gecko patches
+        if: steps.prebuilt.outputs.prebuilt != 'true'
+        run: ./tools/development/apply-patches.sh
+
       - name: Restore Gecko dependency cache
+        if: steps.prebuilt.outputs.prebuilt != 'true'
         uses: actions/cache@v4
         with:
           path: |
@@ -142,16 +430,42 @@ jobs:
             buildcache-gecko-deps-${{ matrix.variant }}-${{ steps.rust_toolchain.outputs.hash }}-
 
       - name: Restore idevice build cache
+        id: idevice_cache
+        if: inputs.build_mode != 'engine-only'
         uses: actions/cache@v4
         with:
           path: |
             support/idevice/target
             browser/Reynard/JIT/RPPairing/libidevice_ffi.a
-          key: buildcache-idevice-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('support/idevice/Cargo.lock', 'support/idevice/Cargo.toml', 'tools/development/build-idevice.sh') }}
+          key: buildcache-idevice-${{ runner.arch }}-${{ steps.xcode_version.outputs.version }}-${{ steps.idevice_commit.outputs.commit }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('support/idevice/Cargo.lock', 'support/idevice/Cargo.toml', 'tools/development/build-idevice.sh') }}
           restore-keys: |
-            buildcache-idevice-${{ steps.rust_toolchain.outputs.hash }}-
+            buildcache-idevice-${{ runner.arch }}-${{ steps.xcode_version.outputs.version }}-${{ steps.idevice_commit.outputs.commit }}-${{ steps.rust_toolchain.outputs.hash }}-
+
+      # P2 (Gemini): kiem tra .a da co sau restore — build-idevice.sh luon
+      # chay `cargo build` (khong co logic skip), nen phai gate o day thi
+      # moi tiet kiem duoc 2,2-2,9 phut. Key cache bao gom Cargo.lock/
+      # Cargo.toml/build-idevice.sh + rust hash nen .a tu cache la dung
+      # version; key miss -> build chay lai (cargo incremental, nhanh).
+      - name: Check idevice library
+        id: idevice_check
+        if: inputs.build_mode != 'engine-only'
+        env:
+          IDEVICE_CACHE_HIT: ${{ steps.idevice_cache.outputs.cache-hit }}
+        run: |
+          # U01: only an EXACT idevice cache hit with a non-empty .a may skip
+          # Cargo. A restore-keys (fallback) hit, a missing .a, or an empty
+          # .a must rebuild — the old test (-f only) could reuse a stale .a.
+          if [ "$IDEVICE_CACHE_HIT" = "true" ] && [ -s browser/Reynard/JIT/RPPairing/libidevice_ffi.a ]; then
+            echo "lib_present=true" >> "$GITHUB_OUTPUT"
+            echo "libidevice_ffi.a present from exact idevice cache hit — skipping cargo build."
+          else
+            rm -f browser/Reynard/JIT/RPPairing/libidevice_ffi.a
+            echo "lib_present=false" >> "$GITHUB_OUTPUT"
+            echo "libidevice_ffi.a missing/empty or idevice cache not an exact hit (cache-hit=$IDEVICE_CACHE_HIT) — will build it."
+          fi
 
       - name: Set up sccache
+        if: steps.prebuilt.outputs.prebuilt != 'true'
         uses: mozilla-actions/sccache-action@v0.0.11
 
       # Warm up the sccache server with retries: a transient GitHub cache
@@ -159,6 +473,7 @@ jobs:
       # build. Mid-build blips are non-fatal cache misses, and
       # SCCACHE_IGNORE_SERVER_IO_ERROR falls back to the local compiler.
       - name: Warm up sccache
+        if: steps.prebuilt.outputs.prebuilt != 'true'
         run: |
           for i in 1 2 3; do
             if sccache --show-stats >/dev/null 2>&1; then
@@ -169,6 +484,17 @@ jobs:
             sleep 10
           done
           echo "::warning::sccache server did not respond after 3 attempts; continuing with local-compiler fallback"
+
+      # B.3: chụp snapshot sccache + RAM/disk TRƯỚC Build Gecko (đã có từ
+      # trước: sccache stats cuối job) — snapshot ĐỊNH KỲ TRONG khi build
+      # nằm ở step Build Gecko bên dưới (bắt peak RAM, không chỉ trước/sau).
+      - name: Snapshot resources before Gecko build
+        if: steps.prebuilt.outputs.prebuilt != 'true'
+        run: |
+          echo "=== $(date -u +%FT%TZ) before Build Gecko ==="
+          sccache --show-stats || true
+          vm_stat || true
+          df -h || true
 
       # Muse: cache the WHOLE Gecko objdir, not just dist. Run #5 proved a
       # dist-only cache is incomplete (missing generated header ErrorList.h),
@@ -185,35 +511,88 @@ jobs:
       # ./mach build continues incrementally instead of restarting from
       # zero. Never save a partial under the exact key: the next run would
       # skip Build Gecko on an incomplete tree.
+      # B.2: KHÔNG ngừng lưu full objdir ngay — chỉ xem xét sau khi build app
+      # trên runner sạch từ prebuilt đã thành công + đánh giá lợi ích giữ
+      # objdir cho lần sửa patch tiếp theo so với chi phí quota cache.
+      # P2 (GPT vong 2, bay cache key): build_args PHAI nam trong objdir key.
+      # Neu khong, trial C.2a doi ThinLTO jobs qua build_args se exact-hit
+      # objdir cu va bo qua Build Gecko — trial bao dat ma chua he thu cau
+      # hinh moi. Hash rut gon 16 ky tu (key khong duoc chua dau phay).
+      # Them runner.arch (ChatGPT da co; MuSe thieu). Dong restore-keys
+      # cuoi cung giu prefix key CU (khong arch/hash) lam fallback: objdir
+      # 0.24.3 cua base build #86 luu duoi key cu — khong co dong nay, build
+      # P2 dau tien se miss hoan toan va build lanh Gecko ~5,5h.
+      - name: Hash build args for cache key
+        id: build_args_hash
+        if: steps.prebuilt.outputs.prebuilt != 'true'
+        run: |
+          set -euo pipefail
+          hash="$(printf '%s' '${{ matrix.build_args }}' | shasum -a 256 | cut -c1-16)"
+          if ! printf '%s' "$hash" | grep -Eq '^[0-9a-f]{16}$'; then
+            echo "::error::build_args hash is not 16 lowercase hex chars: '$hash'"
+            exit 1
+          fi
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
       - name: Restore Gecko objdir cache
         id: gecko_objdir
+        if: steps.prebuilt.outputs.prebuilt != 'true'
         continue-on-error: true
         uses: actions/cache/restore@v4
         with:
           path: engine/firefox/obj-aarch64-apple-ios
-          key: gecko-objdir-${{ matrix.variant }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
+          key: gecko-objdir-${{ matrix.variant }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
           restore-keys: |
-            gecko-objdir-partial-${{ matrix.variant }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}-
-            gecko-objdir-${{ matrix.variant }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-
+            gecko-objdir-partial-${{ matrix.variant }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}-
+            gecko-objdir-${{ matrix.variant }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-
+            gecko-objdir-${{ matrix.variant }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
 
+      # B.3: timeout GIỮ 330 phút (quyết định user 11:28 07/12 theo GPT
+      # vòng 1 — KHÔNG hạ xuống 285: ChatGPT attempt 2 Build Gecko đã mất
+      # 278m18s, hạ xuống 285 chỉ còn dư 6m42s, dễ timeout oan rồi rerun
+      # thừa. 330 chừa đủ cho setup + partial save + dự phòng trong giới
+      # hạn 360 phút của GitHub).
+      # CARGO_INCREMENTAL=0: giảm I/O incremental khi build lạnh.
+      # Snapshot ĐỊNH KỲ TRONG khi build: sampler nền mỗi 5 phút ghi
+      # sccache --show-stats + vm_stat + df -h ra log để bắt peak RAM/swap
+      # (chỉ đo trước/sau sẽ bỏ lỡ đỉnh). Sampler bị kill sau khi build xong
+      # bất kể thành/bại; exit code của build được giữ nguyên.
       - name: Build Gecko
         id: gecko_build
-        if: steps.gecko_objdir.outputs.cache-hit != 'true'
+        if: steps.prebuilt.outputs.prebuilt != 'true' && steps.gecko_objdir.outputs.cache-hit != 'true'
         timeout-minutes: 330
         env:
           CC: clang
           CXX: clang++
           LD: ld64.lld
           MOZ_NOSPAM: "1"
-        run: ./tools/development/build-gecko.sh ${{ matrix.build_args }}
+          CARGO_INCREMENTAL: "0"
+        run: |
+          set +e
+          SAMPLER_LOG="$RUNNER_TEMP/gecko-resource-samples.log"
+          ( while true; do
+              echo "=== $(date -u +%FT%TZ) during Build Gecko ===" >> "$SAMPLER_LOG"
+              sccache --show-stats >> "$SAMPLER_LOG" 2>&1 || true
+              vm_stat >> "$SAMPLER_LOG" 2>&1 || true
+              df -h >> "$SAMPLER_LOG" 2>&1 || true
+              sleep 300
+            done ) &
+          SAMPLER_PID=$!
+          ./tools/development/build-gecko.sh ${{ matrix.build_args }}
+          BUILD_EXIT=$?
+          kill "$SAMPLER_PID" 2>/dev/null || true
+          wait "$SAMPLER_PID" 2>/dev/null || true
+          echo "=== resource samples during Build Gecko (every 5 min) ==="
+          cat "$SAMPLER_LOG" || true
+          exit "$BUILD_EXIT"
 
       - name: Save Gecko objdir cache
-        if: steps.gecko_objdir.outputs.cache-hit != 'true'
+        if: steps.prebuilt.outputs.prebuilt != 'true' && steps.gecko_objdir.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: engine/firefox/obj-aarch64-apple-ios
-          key: gecko-objdir-${{ matrix.variant }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
+          key: gecko-objdir-${{ matrix.variant }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
 
       # Drop Gecko's continuously-changing profile logs and the llama.cpp
       # build dir before the partial save: tar fails with "file changed as
@@ -224,7 +603,7 @@ jobs:
       # diagnostics only and llama.cpp objects rebuild on resume; deleting
       # them loses nothing the next attempt needs.
       - name: Drop changing Gecko logs and llama.cpp before partial save
-        if: ${{ always() && (steps.gecko_build.outcome == 'failure' || steps.gecko_build.outcome == 'cancelled') }}
+        if: ${{ always() && steps.prebuilt.outputs.prebuilt != 'true' && (steps.gecko_build.outcome == 'failure' || steps.gecko_build.outcome == 'cancelled') }}
         run: |
           find engine/firefox/obj-aarch64-apple-ios -name 'profile_log_*.json' -delete || true
           rm -rf engine/firefox/obj-aarch64-apple-ios/third_party/llama.cpp || true
@@ -234,19 +613,352 @@ jobs:
       # restarted from zero. The run-number suffix keeps each partial save
       # unique (cache entries are immutable); the next run restores the
       # newest partial via restore-keys and continues incrementally.
+      # B.3: thêm github.run_attempt vào partial cache key để mỗi lần
+      # re-run có key riêng, không đè/nhầm partial của attempt trước.
       - name: Save partial Gecko objdir cache
-        if: ${{ always() && (steps.gecko_build.outcome == 'failure' || steps.gecko_build.outcome == 'cancelled') }}
+        if: ${{ always() && steps.prebuilt.outputs.prebuilt != 'true' && (steps.gecko_build.outcome == 'failure' || steps.gecko_build.outcome == 'cancelled') }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: engine/firefox/obj-aarch64-apple-ios
-          key: gecko-objdir-partial-${{ matrix.variant }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}-${{ github.run_number }}
+          key: gecko-objdir-partial-${{ matrix.variant }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}-${{ github.run_number }}-attempt-${{ github.run_attempt }}
 
       - name: Build idevice support library
+        if: inputs.build_mode != 'engine-only' && steps.idevice_check.outputs.lib_present != 'true'
         run: ./tools/development/build-idevice.sh
+      # U01: the .a must exist and be non-empty after the build (or after an
+      # exact-hit skip) — a zero-byte .a must never reach packaging.
+      - name: Verify idevice library
+        if: inputs.build_mode != 'engine-only'
+        run: |
+          if [ ! -s browser/Reynard/JIT/RPPairing/libidevice_ffi.a ]; then
+            echo "::error::libidevice_ffi.a missing or empty after build/check — refusing to continue."
+            exit 1
+          fi
+          echo "libidevice_ffi.a OK ($(wc -c < browser/Reynard/JIT/RPPairing/libidevice_ffi.a) bytes)"
+
+      - name: Install packaging dependencies
+        if: inputs.build_mode != 'engine-only'
+        run: brew install ldid
+
+      # B.6 (opt-in, mặc định tắt): stage omni.ja từ prebuilt (nếu có) hoặc
+      # từ objdir vừa build. Script lấy mozpack từ đúng Gecko revision qua
+      # prebuilt/objdir — KHÔNG lấy mozpack mới nhất từ upstream. Nếu stage
+      # fail thì step này fail (không lặng lẽ bỏ qua) để không đóng gói
+      # TIPA với omni.ja dở dang; tắt input build_omnijar để build thường.
+      - name: Stage omni.ja (B.6 trial)
+        id: omnijar
+        if: ${{ inputs.build_omnijar && inputs.build_mode != 'engine-only' }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.prebuilt.outputs.prebuilt }}" = "true" ]; then
+            python3 tools/release/stage-omnijar.py --prebuilt-dir "$GECKO_PREBUILT_DIR" --output "$PWD/engine/prebuilt/omni.ja"
+          else
+            python3 tools/release/stage-omnijar.py --objdir engine/firefox/obj-aarch64-apple-ios --output "$PWD/engine/prebuilt/omni.ja"
+          fi
+          echo "OMNIJA_PATH=$PWD/engine/prebuilt/omni.ja" >> "$GITHUB_ENV"
+
+      # P2 (kinh nghiem P1 — publish-engine.yml lam tuong tu): file upload
+      # qua web GitHub mat bit +x; build-app.sh/create-ipa.sh goi bang ./...
+      # nen can chmod +x truoc khi chay. AddGecko.sh goi bang `sh` va
+      # stage-omnijar.py goi bang `python3` nen khong can.
+      - name: Restore executable bit on packaging scripts
+        if: inputs.build_mode != 'engine-only'
+        run: chmod +x tools/release/build-app.sh tools/release/create-ipa.sh
+
+      # U12: omnijar is strictly opt-in. When build_omnijar=false, remove any
+      # staged omni.ja so a stale file from the prebuilt/objdir can never be
+      # picked up by AddGecko.sh during packaging.
+      - name: Remove stale omni.ja staging (omnijar off)
+        if: ${{ !inputs.build_omnijar && inputs.build_mode != 'engine-only' }}
+        run: rm -f "$PWD/engine/prebuilt/omni.ja"
+
+      - name: Build app
+        if: inputs.build_mode != 'engine-only'
+        run: ./tools/release/build-app.sh --no-signing ${{ inputs.nightly && '--nightly' || '' }}
+
+      - name: Create IPA
+        if: ${{ matrix.variant == 'standard' && inputs.build_normal_ipa && inputs.build_mode != 'engine-only' }}
+        run: ./tools/release/create-ipa.sh
+
+      - name: Create TrollStore TIPA
+        if: ${{ matrix.variant == 'standard' && inputs.build_trollstore_tipa && inputs.build_mode != 'engine-only' }}
+        run: ./tools/release/create-ipa.sh --trollstore
+
+      - name: Create Jailbroken IPA
+        if: ${{ matrix.variant == 'nojemalloc' && inputs.build_jailbroken_ipa && inputs.build_mode != 'engine-only' }}
+        run: ./tools/release/create-ipa.sh --jailbroken
+
+      - name: Upload IPA
+        if: ${{ matrix.variant == 'standard' && inputs.build_normal_ipa && inputs.build_mode != 'engine-only' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muse.ipa
+          path: dist/Muse.ipa
+          if-no-files-found: error
+
+      - name: Upload TrollStore TIPA
+        if: ${{ matrix.variant == 'standard' && inputs.build_trollstore_tipa && inputs.build_mode != 'engine-only' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muse-TrollStore.tipa
+          path: dist/Muse-TrollStore.tipa
+          if-no-files-found: error
+
+      - name: Upload Jailbroken IPA
+        if: ${{ matrix.variant == 'nojemalloc' && inputs.build_jailbroken_ipa && inputs.build_mode != 'engine-only' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muse-Jailbroken.ipa
+          path: dist/Muse-Jailbroken.ipa
+          if-no-files-found: error
+
+      # B.4: .dSYM tách khỏi TIPA, đính kèm riêng (không bắt buộc publish
+      # công khai). create-ipa.sh đã stage vào dist/dSYMs/; không có dSYM
+      # thì chỉ cảnh báo, không fail build.
+      - name: Upload dSYMs
+        if: ${{ matrix.variant == 'standard' && inputs.build_mode != 'engine-only' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muse-dSYMs
+          path: dist/dSYMs
+          if-no-files-found: warn
+
+      - name: Show sccache stats
+        if: ${{ always() && steps.prebuilt.outputs.prebuilt != 'true' }}
+        run: sccache --show-stats || true
+
+  # Duong app-only (P2, GPT vong 2 hang 1+2 + Gemini): chay RIENG, KHONG
+  # giu khoa concurrency cua engine — chi doc prebuilt da xac minh + cache
+  # idevice (read-only) nen cac trial dong goi T5/T6/T8 chay song song that
+  # su. Chi chay khi build_mode == 'app-only'. Bat ky buoc nao fail o day
+  # deu FAIL JOB (khong fallback sang build Gecko): neu prebuilt thieu/sai,
+  # loi phai thay ngay thay vi am tham kich hoat build 330 phut. Khong chua
+  # bat ky buoc ghi cache Gecko/sccache/objdir nao (actions/cache@v4 tu
+  # save o post-job — o day chi dung actions/cache/restore@v4).
+  # Timeout job 30 phut: app-only chi archive + dong goi (muc tieu 5-8
+  # phut); qua 30 phut la treo/xep hang chu khong phai build binh thuong.
+  build-app-only:
+    needs: [resolve]
+    if: ${{ needs.resolve.outputs.should_build == 'true' && inputs.build_mode == 'app-only' }}
+    name: "App-only ${{ matrix.variant == 'standard' && 'Build Standard / TrollStore' || 'Build Jailbroken' }}"
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    env:
+      ENGINE_ID: ${{ fromJSON(needs.resolve.outputs.engine_map)[matrix.variant].engine_id }}
+      PREBUILT_FOUND: ${{ fromJSON(needs.resolve.outputs.engine_map)[matrix.variant].prebuilt_found }}
+      ENGINE_SOURCE_REPO: ${{ needs.resolve.outputs.engine_source_repo }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.checkout_sha }}
+          fetch-depth: 1
+          submodules: false
+
+      - name: Set up latest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.6'
+
+      # U01: pin the Xcode version in the idevice cache key (the toolchain
+      # in the key must match the runner that built the .a).
+      - name: Record Xcode version for cache keys
+        id: xcode_version
+        run: echo "version=$(xcodebuild -version | head -n 1 | tr ' ' '-')" >> "$GITHUB_OUTPUT"
+
+      # Strict app-only (GPT vong 2 hang 1): bat buoc co prebuilt hop le.
+      # resolve-engine da kiem tra release ton tai; neu prebuilt_found=false
+      # thi dung ngay tai day voi thong bao ro (khong thu download vo ich,
+      # khong fallback Gecko). Neu download/verify fail -> exit 1 (set -euo
+      # pipefail, khong continue-on-error). Ghi ro nguon: repo + tag +
+      # ENGINE_ID (yeu cau T3-X cua GPT); shasum -c in SHA-256 tarball thuc
+      # te ra log. Khong kiem tra rustc o day: app-only khong bien dich
+      # Gecko nen toolchain cua prebuilt khong anh huong archive.
+      - name: Download prebuilt engine
+        id: prebuilt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${PREBUILT_FOUND}" != "true" ]; then
+            echo "::error::build_mode=app-only requires a published prebuilt engine, but resolve-engine found no release engine-$ENGINE_ID in $ENGINE_SOURCE_REPO. Publish it first (Actions -> Publish Engine), or use build_mode=auto."
+            exit 1
+          fi
+          echo "Prebuilt source: repo=$ENGINE_SOURCE_REPO tag=engine-$ENGINE_ID"
+          PREBUILT_DIR="$PWD/engine/prebuilt/gecko-prebuilt-$ENGINE_ID"
+          mkdir -p engine/prebuilt
+          gh release download "engine-$ENGINE_ID" \
+            --repo "$ENGINE_SOURCE_REPO" \
+            --pattern "gecko-prebuilt-$ENGINE_ID.tar.zst" \
+            --pattern "gecko-prebuilt-$ENGINE_ID.tar.zst.sha256" \
+            --pattern "manifest.json" \
+            --dir engine/prebuilt
+          cd engine/prebuilt
+          shasum -a 256 -c "gecko-prebuilt-$ENGINE_ID.tar.zst.sha256"
+          echo "Prebuilt tarball sha256: $(shasum -a 256 "gecko-prebuilt-$ENGINE_ID.tar.zst" | cut -d' ' -f1)"
+          mkdir -p "gecko-prebuilt-$ENGINE_ID"
+          tar -xf "gecko-prebuilt-$ENGINE_ID.tar.zst" -C "gecko-prebuilt-$ENGINE_ID" --strip-components=1
+          MANIFEST_ENGINE_ID="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json'))['engine_id'])" 2>/dev/null)"
+          if [ "$MANIFEST_ENGINE_ID" != "$ENGINE_ID" ]; then
+            echo "::error::Prebuilt manifest ENGINE_ID ($MANIFEST_ENGINE_ID) != resolved ($ENGINE_ID) — refusing to build from a mismatched engine."
+            exit 1
+          fi
+          if [ ! -f "gecko-prebuilt-$ENGINE_ID/dist/bin/XUL" ]; then
+            echo "::error::Prebuilt missing dist/bin/XUL — refusing to build."
+            exit 1
+          fi
+          if ! find "gecko-prebuilt-$ENGINE_ID/dist/include" -name 'ErrorList.h' -print -quit | grep -q .; then
+            echo "::error::Prebuilt missing ErrorList.h under dist/include — refusing to build."
+            exit 1
+          fi
+          # U08: same file checks as the auto path, but strict (fail the job).
+          if [ ! -d "gecko-prebuilt-$ENGINE_ID/default-theme" ] || [ -z "$(ls -A "gecko-prebuilt-$ENGINE_ID/default-theme" 2>/dev/null)" ]; then
+            echo "::error::Prebuilt missing default-theme at gecko-prebuilt-$ENGINE_ID/default-theme — refusing to build."
+            exit 1
+          fi
+          if ! ls "gecko-prebuilt-$ENGINE_ID/dist/bin/"*.dylib >/dev/null 2>&1; then
+            echo "::error::Prebuilt has no dylibs under dist/bin — refusing to build."
+            exit 1
+          fi
+          MANIFEST_VARIANT="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json')).get('variant',''))" 2>/dev/null)"
+          if [ "$MANIFEST_VARIANT" != "${{ matrix.variant }}" ]; then
+            echo "::error::Prebuilt manifest variant ($MANIFEST_VARIANT) != matrix variant (${{ matrix.variant }}) — refusing to build."
+            exit 1
+          fi
+          MANIFEST_MOZCONFIG="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json')).get('mozconfig_normalized',''))" 2>/dev/null)"
+          case "$MANIFEST_MOZCONFIG" in
+            *--enable-application=mobile/ios*) ;;
+            *)
+              echo "::error::Prebuilt manifest mozconfig does not declare --enable-application=mobile/ios — refusing to build."
+              exit 1
+              ;;
+          esac
+          if ! lipo -archs "gecko-prebuilt-$ENGINE_ID/dist/bin/XUL" 2>/dev/null | grep -qw arm64; then
+            echo "::error::Prebuilt XUL is not arm64 — refusing to build."
+            exit 1
+          fi
+          # U08 (bo sung review2): arm64 chi chung minh slice, khong chung
+          # minh target iOS device (macOS Apple Silicon / simulator cung
+          # arm64). Manifest khong co truong target rieng; kiem tra truc tiep
+          # tren XUL: LC_BUILD_VERSION platform 2 = iOS device (7 = simulator,
+          # 1 = macOS). otool co san cung lipo (cctools); vtool la fallback.
+          # vtool tra ten (IOS) thay vi so (2) nen chap nhan ca "2" va "IOS".
+          # `|| true` de lenh thay the that bai khong abort step (set -e o
+          # job app-only).
+          XUL_PLATFORM="$(otool -arch arm64 -l "gecko-prebuilt-$ENGINE_ID/dist/bin/XUL" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f && /platform/{print $2; exit}' || true)"
+          if [ -z "$XUL_PLATFORM" ]; then
+            XUL_PLATFORM="$(xcrun vtool -arch arm64 -show-build "gecko-prebuilt-$ENGINE_ID/dist/bin/XUL" 2>/dev/null | awk '/LC_BUILD_VERSION/{f=1} f && /platform/{print $2; exit}' || true)"
+          fi
+          if [ "$XUL_PLATFORM" != "2" ] && [ "$XUL_PLATFORM" != "IOS" ]; then
+            echo "::error::Prebuilt XUL is not an iOS-device binary (LC_BUILD_VERSION platform=${XUL_PLATFORM:-unknown}, want 2) — refusing to build."
+            exit 1
+          fi
+          if find "gecko-prebuilt-$ENGINE_ID/dist" -type l ! -exec test -e {} \; -print -quit | grep -q .; then
+            echo "::error::Prebuilt dist contains broken symlinks — refusing to build."
+            exit 1
+          fi
+          echo "Prebuilt engine OK: ENGINE_ID=$ENGINE_ID"
+          echo "GECKO_DIST=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
+          echo "GECKO_PREBUILT_DIR=$PREBUILT_DIR" >> "$GITHUB_ENV"
+          echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+
+      # Idevice init chay luon (xem ghi chu o job build): hashFiles() cua
+      # idevice cache key can Cargo.lock ton tai.
+      - name: Initialize idevice submodule
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive support/idevice
+
+      # U01: pin the idevice submodule commit in the cache key.
+      - name: Record idevice submodule commit
+        id: idevice_commit
+        run: echo "commit=$(git -C support/idevice rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Xem ghi chu o job build: Rust giu khong gate (~0,1 phut) vi cache
+      # key can rust hash truoc khi restore; chi `cargo build` la gate.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Hash Rust toolchain for cache
+        id: rust_toolchain
+        run: echo "hash=$(rustc -Vv | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      # Read-only restore: job nay chay song song, tuyet doi khong duoc
+      # ghi cache (actions/cache@v4 tu save o post-job khi miss).
+      - name: Restore idevice build cache
+        id: idevice_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            support/idevice/target
+            browser/Reynard/JIT/RPPairing/libidevice_ffi.a
+          key: buildcache-idevice-${{ runner.arch }}-${{ steps.xcode_version.outputs.version }}-${{ steps.idevice_commit.outputs.commit }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('support/idevice/Cargo.lock', 'support/idevice/Cargo.toml', 'tools/development/build-idevice.sh') }}
+          restore-keys: |
+            buildcache-idevice-${{ runner.arch }}-${{ steps.xcode_version.outputs.version }}-${{ steps.idevice_commit.outputs.commit }}-${{ steps.rust_toolchain.outputs.hash }}-
+
+      - name: Check idevice library
+        id: idevice_check
+        env:
+          IDEVICE_CACHE_HIT: ${{ steps.idevice_cache.outputs.cache-hit }}
+        run: |
+          # U01: only an EXACT idevice cache hit with a non-empty .a may skip
+          # Cargo. A restore-keys (fallback) hit, a missing .a, or an empty
+          # .a must rebuild — the old test (-f only) could reuse a stale .a.
+          if [ "$IDEVICE_CACHE_HIT" = "true" ] && [ -s browser/Reynard/JIT/RPPairing/libidevice_ffi.a ]; then
+            echo "lib_present=true" >> "$GITHUB_OUTPUT"
+            echo "libidevice_ffi.a present from exact idevice cache hit — skipping cargo build."
+          else
+            rm -f browser/Reynard/JIT/RPPairing/libidevice_ffi.a
+            echo "lib_present=false" >> "$GITHUB_OUTPUT"
+            echo "libidevice_ffi.a missing/empty or idevice cache not an exact hit (cache-hit=$IDEVICE_CACHE_HIT) — will build it."
+          fi
+
+      - name: Build idevice support library
+        if: steps.idevice_check.outputs.lib_present != 'true'
+        run: ./tools/development/build-idevice.sh
+
+      # U01: the .a must exist and be non-empty after the build (or after an
+      # exact-hit skip) — a zero-byte .a must never reach packaging.
+      - name: Verify idevice library
+        run: |
+          if [ ! -s browser/Reynard/JIT/RPPairing/libidevice_ffi.a ]; then
+            echo "::error::libidevice_ffi.a missing or empty after build/check — refusing to continue."
+            exit 1
+          fi
+          echo "libidevice_ffi.a OK ($(wc -c < browser/Reynard/JIT/RPPairing/libidevice_ffi.a) bytes)"
 
       - name: Install packaging dependencies
         run: brew install ldid
+
+      # B.6 (opt-in): prebuilt da chac chan co o day nen chi can nhanh nay.
+      - name: Stage omni.ja (B.6 trial)
+        id: omnijar
+        if: ${{ inputs.build_omnijar }}
+        run: |
+          set -euo pipefail
+          python3 tools/release/stage-omnijar.py --prebuilt-dir "$GECKO_PREBUILT_DIR" --output "$PWD/engine/prebuilt/omni.ja"
+          echo "OMNIJA_PATH=$PWD/engine/prebuilt/omni.ja" >> "$GITHUB_ENV"
+
+      # P2 (kinh nghiem P1 — publish-engine.yml lam tuong tu): file upload
+      # qua web GitHub mat bit +x; build-app.sh/create-ipa.sh goi bang ./...
+      # nen can chmod +x truoc khi chay. AddGecko.sh goi bang `sh` va
+      # stage-omnijar.py goi bang `python3` nen khong can.
+      - name: Restore executable bit on packaging scripts
+        run: chmod +x tools/release/build-app.sh tools/release/create-ipa.sh
+
+      # U12: omnijar is strictly opt-in. When build_omnijar=false, remove any
+      # staged omni.ja so a stale file from the prebuilt/objdir can never be
+      # picked up by AddGecko.sh during packaging.
+      - name: Remove stale omni.ja staging (omnijar off)
+        if: ${{ !inputs.build_omnijar }}
+        run: rm -f "$PWD/engine/prebuilt/omni.ja"
 
       - name: Build app
         run: ./tools/release/build-app.sh --no-signing ${{ inputs.nightly && '--nightly' || '' }}
@@ -287,6 +999,10 @@ jobs:
           path: dist/Muse-Jailbroken.ipa
           if-no-files-found: error
 
-      - name: Show sccache stats
-        if: always()
-        run: sccache --show-stats || true
+      - name: Upload dSYMs
+        if: ${{ matrix.variant == 'standard' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Muse-dSYMs
+          path: dist/dSYMs
+          if-no-files-found: warn

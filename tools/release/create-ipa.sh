@@ -40,15 +40,37 @@ if [ -z "$APP_PATH" ]; then
 	exit 1
 fi
 
-# I absolutely hate Apple for this
-# Why is my bundle identifier just become unavailable for no reason?
-plutil -replace CFBundleIdentifier -string "ai.muse.browser" "$APP_PATH/Info.plist"
-plutil -replace CFBundleIdentifier -string "ai.muse.browser.Helper" "$APP_PATH/PlugIns/Reynard Helper.appex/Info.plist"
-plutil -replace CFBundleIdentifier -string "ai.muse.browser.OpenIn" "$APP_PATH/PlugIns/OpenIn.appex/Info.plist"
-
 rm -rf "$WORK_DIR" "$ROOT_DIR/dist/$OUTPUT_NAME"
 mkdir -p "$WORK_DIR/Payload"
 cp -R "$APP_PATH" "$WORK_DIR/Payload/"
+
+# B.4: sửa Bundle ID trên BẢN SAO staging trong $WORK_DIR/Payload, SAU bước
+# copy .app — giữ .xcarchive gốc nguyên vẹn để làm đối chứng và đóng gói
+# lại nhiều biến thể từ 1 archive. (Trước đây plutil sửa thẳng $APP_PATH.)
+STAGED_APP="$WORK_DIR/Payload/$(basename "$APP_PATH")"
+# I absolutely hate Apple for this
+# Why is my bundle identifier just become unavailable for no reason?
+plutil -replace CFBundleIdentifier -string "ai.muse.browser" "$STAGED_APP/Info.plist"
+plutil -replace CFBundleIdentifier -string "ai.muse.browser.Helper" "$STAGED_APP/PlugIns/Reynard Helper.appex/Info.plist"
+plutil -replace CFBundleIdentifier -string "ai.muse.browser.OpenIn" "$STAGED_APP/PlugIns/OpenIn.appex/Info.plist"
+
+# B.4: tách .dSYM khỏi TIPA — stage các .dSYM của target Xcode ra
+# dist/dSYMs/ để workflow đính kèm riêng vào Release (không bắt buộc
+# publish công khai, không nhét vào TIPA).
+# CHƯA XÁC MINH: tên/đủ 4 target .dSYM — staging không liệt kê được dSYM
+# của archive; script copy tất cả *.dSYM tìm thấy, cảnh báo nếu không có.
+DSYM_DIR="$ROOT_DIR/dist/dSYMs"
+rm -rf "$DSYM_DIR"
+mkdir -p "$DSYM_DIR"
+if [ -d "$ARCHIVE_DIR/dSYMs" ]; then
+	for dsym in "$ARCHIVE_DIR/dSYMs/"*.dSYM; do
+		[ -d "$dsym" ] || continue
+		cp -R "$dsym" "$DSYM_DIR/"
+	done
+fi
+if [ -z "$(find "$DSYM_DIR" -maxdepth 1 -name '*.dSYM' -print -quit)" ]; then
+	echo "WARNING: no .dSYM found in $ARCHIVE_DIR/dSYMs (expected 4 Xcode targets — CHƯA XÁC MINH)"
+fi
 
 cd "$WORK_DIR"
 

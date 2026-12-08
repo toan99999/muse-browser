@@ -42,15 +42,32 @@ if [ "$NIGHTLY" = true ]; then
 fi
 
 run_xcodebuild() {
-	xcodebuild archive \
-		-scheme "Reynard" \
-		-archivePath "$DIST_DIR/Reynard.xcarchive" \
-		-project "$PROJECT_PATH" \
-		-sdk iphoneos \
-		-arch arm64 \
-		-configuration Release \
-		-xcconfig "$BUILD_XCCONFIG_PATH" \
-		"$@"
+	# B.2: khi build app-only từ prebuilt, workflow đặt GECKO_DIST trỏ vào
+	# engine/prebuilt/gecko-prebuilt-<ENGINE_ID>/dist. Truyền qua dòng
+	# lệnh xcodebuild để override GECKO_DIST trong Reynard.xcconfig (mặc
+	# định vẫn là objdir). Không đặt thì dùng giá trị xcconfig như cũ.
+	if [ -n "${GECKO_DIST:-}" ]; then
+		xcodebuild archive \
+			-scheme "Reynard" \
+			-archivePath "$DIST_DIR/Reynard.xcarchive" \
+			-project "$PROJECT_PATH" \
+			-sdk iphoneos \
+			-arch arm64 \
+			-configuration Release \
+			-xcconfig "$BUILD_XCCONFIG_PATH" \
+			"GECKO_DIST=$GECKO_DIST" \
+			"$@"
+	else
+		xcodebuild archive \
+			-scheme "Reynard" \
+			-archivePath "$DIST_DIR/Reynard.xcarchive" \
+			-project "$PROJECT_PATH" \
+			-sdk iphoneos \
+			-arch arm64 \
+			-configuration Release \
+			-xcconfig "$BUILD_XCCONFIG_PATH" \
+			"$@"
+	fi
 }
 
 if [ "$NO_SIGNING" = true ]; then
