@@ -370,8 +370,7 @@ jobs:
             exit 0
           fi
           echo "Prebuilt engine OK: ENGINE_ID=$ENGINE_ID"
-          echo "GECKO_DIST=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
-          echo "GECKO_PREBUILT_DIR=$PREBUILT_DIR" >> "$GITHUB_ENV"
+          echo "GECKO_DIST_OVERRIDE=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
           echo "prebuilt=true" >> "$GITHUB_OUTPUT"
 
       # P2 (GPT vong 2 hang 5): chi cai dependency cua ENGINE o day.
@@ -863,8 +862,7 @@ jobs:
             exit 1
           fi
           echo "Prebuilt engine OK: ENGINE_ID=$ENGINE_ID"
-          echo "GECKO_DIST=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
-          echo "GECKO_PREBUILT_DIR=$PREBUILT_DIR" >> "$GITHUB_ENV"
+          echo "GECKO_DIST_OVERRIDE=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
           echo "prebuilt=true" >> "$GITHUB_OUTPUT"
 
       # Idevice init chay luon (xem ghi chu o job build): hashFiles() cua
