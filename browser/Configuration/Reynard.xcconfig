@@ -9,11 +9,12 @@ VALID_ARCHS = arm64
 ENABLE_BITCODE = NO
 
 // B.2: GECKO_DIST mặc định trỏ vào objdir (đường dẫn build Gecko đầy đủ).
-// Khi build app-only từ prebuilt, build-app.sh truyền GECKO_DIST qua dòng
-// lệnh xcodebuild, trỏ vào engine/prebuilt/gecko-prebuilt-<ENGINE_ID>/dist.
-// AddGecko.sh đọc default-theme từ ${GECKO_DIST}/../default-theme trước,
-// rồi mới rơi về source engine/firefox — nên cả hai đường đều dùng chung
-// HEADER/LIBRARY_SEARCH_PATHS bên dưới mà không cần sửa file này thêm.
+// Khi build app-only từ prebuilt, build-app.sh sửa thẳng GECKO_DIST trong
+// bản copy xcconfig này (qua GECKO_DIST_OVERRIDE, đường dẫn tuyệt đối tới
+// engine/prebuilt/gecko-prebuilt-<ENGINE_ID>/dist) — truyền qua dòng lệnh
+// xcodebuild KHÔNG có tác dụng với bước quét bridging header của target
+// GeckoView (run #89). AddGecko.sh đọc default-theme từ
+// ${GECKO_DIST}/../default-theme trước, rồi mới rơi về source engine/firefox.
 GECKO_DIST = $(SRCROOT)/../engine/firefox/obj-aarch64-apple-ios/dist
 
 HEADER_SEARCH_PATHS = $(inherited) $(GECKO_DIST)/include $(GECKO_DIST)/include/GeckoView $(SRCROOT)/GeckoView
