@@ -29,6 +29,19 @@ mkdir -p "$DIST_DIR"
 
 cp "$XCCONFIG_PATH" "$BUILD_XCCONFIG_PATH"
 
+# B.2 — Prebuilt Engine: khi GECKO_DIST_OVERRIDE được đặt (job build tải
+# prebuilt khớp ENGINE_ID và ghi vào $GITHUB_ENV), trỏ bản copy của xcconfig
+# sang dist của prebuilt thay cho objdir build tại chỗ. AddGecko.sh (chạy
+# trong Xcode build phase) đọc GECKO_DIST từ xcconfig này.
+# LƯU Ý (run #89): truyền GECKO_DIST qua dòng lệnh xcodebuild KHÔNG có tác
+# dụng với bước quét bridging header của target GeckoView (log vẫn hiện
+# -I objdir) — phải sửa thẳng trong xcconfig như track ChatGPT mới chạy.
+if [ -n "${GECKO_DIST_OVERRIDE:-}" ]; then
+	sed -i '' -E \
+		-e "s|^GECKO_DIST = .*|GECKO_DIST = $GECKO_DIST_OVERRIDE|" \
+		"$BUILD_XCCONFIG_PATH"
+fi
+
 BUILD_SHA=$(git -C "$ROOT_DIR" rev-parse HEAD | cut -c1-7)
 sed -i '' -E \
 	-e "s|^CURRENT_BUILD = .*|CURRENT_BUILD = $BUILD_SHA|" \
@@ -42,32 +55,15 @@ if [ "$NIGHTLY" = true ]; then
 fi
 
 run_xcodebuild() {
-	# B.2: khi build app-only từ prebuilt, workflow đặt GECKO_DIST trỏ vào
-	# engine/prebuilt/gecko-prebuilt-<ENGINE_ID>/dist. Truyền qua dòng
-	# lệnh xcodebuild để override GECKO_DIST trong Reynard.xcconfig (mặc
-	# định vẫn là objdir). Không đặt thì dùng giá trị xcconfig như cũ.
-	if [ -n "${GECKO_DIST:-}" ]; then
-		xcodebuild archive \
-			-scheme "Reynard" \
-			-archivePath "$DIST_DIR/Reynard.xcarchive" \
-			-project "$PROJECT_PATH" \
-			-sdk iphoneos \
-			-arch arm64 \
-			-configuration Release \
-			-xcconfig "$BUILD_XCCONFIG_PATH" \
-			"GECKO_DIST=$GECKO_DIST" \
-			"$@"
-	else
-		xcodebuild archive \
-			-scheme "Reynard" \
-			-archivePath "$DIST_DIR/Reynard.xcarchive" \
-			-project "$PROJECT_PATH" \
-			-sdk iphoneos \
-			-arch arm64 \
-			-configuration Release \
-			-xcconfig "$BUILD_XCCONFIG_PATH" \
-			"$@"
-	fi
+	xcodebuild archive \
+		-scheme "Reynard" \
+		-archivePath "$DIST_DIR/Reynard.xcarchive" \
+		-project "$PROJECT_PATH" \
+		-sdk iphoneos \
+		-arch arm64 \
+		-configuration Release \
+		-xcconfig "$BUILD_XCCONFIG_PATH" \
+		"$@"
 }
 
 if [ "$NO_SIGNING" = true ]; then
