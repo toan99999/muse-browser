@@ -136,7 +136,7 @@ if ! find "$PKG_DIR/dist/include" -name 'ErrorList.h' -print -quit 2>/dev/null |
 	exit 1
 fi
 # dist/bin: copy nguyên, KHÔNG strip.
-cp -R "$OBJDIR/dist/bin" "$PKG_DIR/dist/bin"
+cp -RL "$OBJDIR/dist/bin" "$PKG_DIR/dist/bin"
 
 # default-theme/ (B.2: AddGecko.sh đọc từ ${GECKO_DIST}/../default-theme).
 DEFAULT_THEME_SRC="engine/firefox/toolkit/mozapps/extensions/default-theme"
