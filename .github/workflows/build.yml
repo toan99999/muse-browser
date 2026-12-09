@@ -370,7 +370,8 @@ jobs:
             exit 0
           fi
           echo "Prebuilt engine OK: ENGINE_ID=$ENGINE_ID"
-          echo "GECKO_DIST_OVERRIDE=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
+          echo "GECKO_DIST=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
+          echo "GECKO_PREBUILT_DIR=$PREBUILT_DIR" >> "$GITHUB_ENV"
           echo "prebuilt=true" >> "$GITHUB_OUTPUT"
 
       # P2 (GPT vong 2 hang 5): chi cai dependency cua ENGINE o day.
@@ -802,7 +803,14 @@ jobs:
           echo "Prebuilt tarball sha256: $(shasum -a 256 "gecko-prebuilt-$ENGINE_ID.tar.zst" | cut -d' ' -f1)"
           mkdir -p "gecko-prebuilt-$ENGINE_ID"
           tar -xf "gecko-prebuilt-$ENGINE_ID.tar.zst" -C "gecko-prebuilt-$ENGINE_ID" --strip-components=1
-          MANIFEST_ENGINE_ID="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json'))['engine_id'])" 2>/dev/null)"
+          # T3-X: prefer the manifest downloaded from the release (it carries
+          # mozconfig_normalized for cross-repo prebuilts); fall back to the
+          # manifest embedded in the tarball (MuSe exports embed it).
+          MANIFEST_FILE="gecko-prebuilt-$ENGINE_ID/manifest.json"
+          if [ -s manifest.json ] && python3 -c "import json; d=json.load(open('manifest.json')); d['engine_id']" >/dev/null 2>&1; then
+            MANIFEST_FILE="manifest.json"
+          fi
+          MANIFEST_ENGINE_ID="$(python3 -c "import json; print(json.load(open('$MANIFEST_FILE'))['engine_id'])" 2>/dev/null)"
           if [ "$MANIFEST_ENGINE_ID" != "$ENGINE_ID" ]; then
             echo "::error::Prebuilt manifest ENGINE_ID ($MANIFEST_ENGINE_ID) != resolved ($ENGINE_ID) — refusing to build from a mismatched engine."
             exit 1
@@ -824,12 +832,12 @@ jobs:
             echo "::error::Prebuilt has no dylibs under dist/bin — refusing to build."
             exit 1
           fi
-          MANIFEST_VARIANT="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json')).get('variant',''))" 2>/dev/null)"
+          MANIFEST_VARIANT="$(python3 -c "import json; print(json.load(open('$MANIFEST_FILE')).get('variant',''))" 2>/dev/null)"
           if [ "$MANIFEST_VARIANT" != "${{ matrix.variant }}" ]; then
             echo "::error::Prebuilt manifest variant ($MANIFEST_VARIANT) != matrix variant (${{ matrix.variant }}) — refusing to build."
             exit 1
           fi
-          MANIFEST_MOZCONFIG="$(python3 -c "import json; print(json.load(open('gecko-prebuilt-$ENGINE_ID/manifest.json')).get('mozconfig_normalized',''))" 2>/dev/null)"
+          MANIFEST_MOZCONFIG="$(python3 -c "import json; print(json.load(open('$MANIFEST_FILE')).get('mozconfig_normalized',''))" 2>/dev/null)"
           case "$MANIFEST_MOZCONFIG" in
             *--enable-application=mobile/ios*) ;;
             *)
@@ -862,7 +870,8 @@ jobs:
             exit 1
           fi
           echo "Prebuilt engine OK: ENGINE_ID=$ENGINE_ID"
-          echo "GECKO_DIST_OVERRIDE=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
+          echo "GECKO_DIST=$PREBUILT_DIR/dist" >> "$GITHUB_ENV"
+          echo "GECKO_PREBUILT_DIR=$PREBUILT_DIR" >> "$GITHUB_ENV"
           echo "prebuilt=true" >> "$GITHUB_OUTPUT"
 
       # Idevice init chay luon (xem ghi chu o job build): hashFiles() cua
