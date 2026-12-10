@@ -20,6 +20,11 @@ on:
         required: false
         default: false
         type: boolean
+      strip_gecko_symbols:
+        description: "B.5 trial (opt-in): strip local symbols (-x) from Gecko binaries in AddGecko.sh (XUL only by default); off = normal build"
+        required: false
+        default: false
+        type: boolean
       engine_source_repo:
         description: "T3-X: repository holding the prebuilt engine release (e.g. toan99999/muse-browser). Empty = this repository."
         required: false
@@ -60,4 +65,5 @@ jobs:
       # false / ''), khong ghi de default cua build.yml.
       build_mode: ${{ inputs.build_mode || 'auto' }}
       build_omnijar: ${{ inputs.build_omnijar || false }}
+      strip_gecko_symbols: ${{ inputs.strip_gecko_symbols || false }}
       engine_source_repo: ${{ inputs.engine_source_repo || '' }}
