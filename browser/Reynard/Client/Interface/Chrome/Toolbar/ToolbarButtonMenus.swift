@@ -153,19 +153,29 @@ final class ToolbarButtonMenus {
     
     private final class LibraryMenuDelegate: NSObject, UIContextMenuInteractionDelegate {
         private let onSelect: (LibrarySection) -> Void
-        
-        init(onSelect: @escaping (LibrarySection) -> Void) {
+        private let onShowTabOverview: (() -> Void)?
+
+        init(onSelect: @escaping (LibrarySection) -> Void, onShowTabOverview: (() -> Void)? = nil) {
             self.onSelect = onSelect
+            self.onShowTabOverview = onShowTabOverview
         }
-        
+
         func contextMenuInteraction(
             _ interaction: UIContextMenuInteraction,
             configurationForMenuAtLocation location: CGPoint
         ) -> UIContextMenuConfiguration? {
-            let actions = LibrarySection.allCases.map { section in
+            // Phase 1A: only visible Library sections, plus an "Open
+            // Sessions" rescue entry that opens TabOverview (the way back
+            // to the main chat from a popup/secondary tab).
+            var actions: [UIAction] = AppProfile.filterLibrarySections(LibrarySection.allCases).map { section in
                 UIAction(title: section.title, image: section.tabBarItem.image) { [onSelect] _ in
                     onSelect(section)
                 }
+            }
+            if AppProfile.isSinglePurpose, let onShowTabOverview = onShowTabOverview {
+                actions.append(UIAction(title: NSLocalizedString("Open Sessions", comment: ""), image: UIImage(named: "reynard.square.on.square")) { _ in
+                    onShowTabOverview()
+                })
             }
             let menu = UIMenu(title: "", children: actions)
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
@@ -274,10 +284,11 @@ final class ToolbarButtonMenus {
     
     func installLibraryMenus(
         on buttons: [ToolbarButton],
-        onSelect: @escaping (LibrarySection) -> Void
+        onSelect: @escaping (LibrarySection) -> Void,
+        onShowTabOverview: (() -> Void)? = nil
     ) {
         buttons.forEach { button in
-            let delegate = LibraryMenuDelegate(onSelect: onSelect)
+            let delegate = LibraryMenuDelegate(onSelect: onSelect, onShowTabOverview: onShowTabOverview)
             button.addInteraction(UIContextMenuInteraction(delegate: delegate))
             libraryMenuDelegates.append(delegate)
         }

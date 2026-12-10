@@ -75,8 +75,10 @@ enum ToolbarPlacement {
     
     var defaultItems: [ToolbarItem] {
         switch self {
-        case .bottomToolbar: return [.back, .forward, .share, .library, .tabOverview]
-        case .topToolbar: return [.share, .newTab, .tabOverview]
+        // Phase 1A: tab/reader/history/bookmark items leave the default
+        // toolbar in single-purpose mode (filtered via AppProfile).
+        case .bottomToolbar: return AppProfile.filterToolbarItems([.back, .forward, .share, .library, .tabOverview])
+        case .topToolbar: return AppProfile.filterToolbarItems([.share, .newTab, .tabOverview])
         }
     }
     
@@ -89,18 +91,23 @@ enum ToolbarPlacement {
     
     var availableItems: [ToolbarItem] {
         switch self {
+        // Phase 1A: hidden items cannot be re-added through toolbar
+        // customisation in single-purpose mode.
         case .bottomToolbar:
-            return ToolbarItem.allCases
+            return AppProfile.filterToolbarItems(ToolbarItem.allCases)
         case .topToolbar:
-            return ToolbarItem.allCases.filter { ![.back, .forward, .library].contains($0) }
+            return AppProfile.filterToolbarItems(ToolbarItem.allCases.filter { ![.back, .forward, .library].contains($0) })
         }
     }
-    
+
     var items: [ToolbarItem] {
         get {
             switch self {
-            case .bottomToolbar: return Prefs.AppearanceSettings.bottomToolbarItems
-            case .topToolbar: return Prefs.AppearanceSettings.topToolbarItems
+            // Phase 1A: a stored configuration from an older build may still
+            // contain hidden items; filter them on read (never write back
+            // from this getter — the stored preference is left alone).
+            case .bottomToolbar: return AppProfile.filterToolbarItems(Prefs.AppearanceSettings.bottomToolbarItems)
+            case .topToolbar: return AppProfile.filterToolbarItems(Prefs.AppearanceSettings.topToolbarItems)
             }
         }
         nonmutating set {

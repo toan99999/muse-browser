@@ -262,8 +262,11 @@ final class BottomToolbar: UIView {
         )
     }
     
-    func configureLibraryMenus(onSelect: @escaping (LibrarySection) -> Void) {
-        buttonMenus.installLibraryMenus(on: [button(for: .library)], onSelect: onSelect)
+    func configureLibraryMenus(
+        onSelect: @escaping (LibrarySection) -> Void,
+        onShowTabOverview: (() -> Void)? = nil
+    ) {
+        buttonMenus.installLibraryMenus(on: [button(for: .library)], onSelect: onSelect, onShowTabOverview: onShowTabOverview)
     }
     
     func configureTabOverviewMenus(
