@@ -160,7 +160,37 @@ final class BrowserPreferences {
             key("TrackingProtection", "globalPrivacyControlEnabled"): false,
         ])
     }
-    
+
+    // MARK: - App Parity Migration (Phase 1A)
+
+    /// One-time, idempotent migration of startup-related preferences for
+    /// single-purpose mode (GPT round 4, Q2). Runs once, before the first
+    /// `createInitialTab`, from `main.swift`.
+    ///
+    /// Migrates only the three preferences that change startup behaviour:
+    /// opening screen → `.lastTab`, new-tab display → `.customURL`, custom
+    /// new-tab URL → the app origin. Everything else is left untouched:
+    /// no cookies/storage/session reset, no mic/camera, Tracking Protection,
+    /// DNS or HTTPS-only change. Calling it again is a no-op.
+    static func migrateAppParityPreferencesIfNeeded() {
+        guard AppProfile.isSinglePurpose else { return }
+
+        let versionKey = shared.key("AppParity", "migrationVersion")
+        guard UserDefaults.standard.integer(forKey: versionKey) < 1 else { return }
+
+        if HomepageSettings.openingScreen != .lastTab {
+            HomepageSettings.openingScreen = .lastTab
+        }
+        if NewTabSettings.newTabDisplayOption != .customURL {
+            NewTabSettings.newTabDisplayOption = .customURL
+        }
+        if NewTabSettings.customNewTabURL != AppProfile.startURL {
+            NewTabSettings.customNewTabURL = AppProfile.startURL
+        }
+
+        UserDefaults.standard.set(1, forKey: versionKey)
+    }
+
     func bool(forSetting setting: String, key name: String) -> Bool {
         UserDefaults.standard.bool(forKey: key(setting, name))
     }
