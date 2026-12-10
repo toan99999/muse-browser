@@ -239,7 +239,7 @@ enum ApplicationMenuBuilder {
                 #selector(BrowserViewController.closeOtherTabsKeyCommand(_:)),
             ]
             func filtered(_ commands: [UIKeyCommand]) -> [UIKeyCommand] {
-                commands.filter { !hiddenActions.contains($0.action) }
+                commands.filter { $0.action.map { !hiddenActions.contains($0) } ?? true }
             }
             return (
                 filtered(fileCommands), filtered(editCommands), filtered(viewCommands),
