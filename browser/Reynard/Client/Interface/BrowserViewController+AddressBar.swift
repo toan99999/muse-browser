@@ -254,6 +254,11 @@ extension BrowserViewController: AddressBarDelegate, AddressBarGestureDelegate {
     }
     
     func presentTabOverviewFromGesture(animated: Bool) {
+        // Phase 1A: swiping up on the address bar no longer opens
+        // TabOverview in single-purpose mode. TabOverview is a rescue tool,
+        // reached from the Library menu ("Open Sessions"). The gesture
+        // recognizer itself stays so it does not swallow other gestures.
+        guard !AppProfile.isSinglePurpose else { return }
         setTabOverviewVisible(true, animated: animated)
     }
     

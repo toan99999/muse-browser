@@ -55,22 +55,34 @@ extension BrowserViewController {
     }
     
     func presentLibrary(
-        initialSection: LibrarySection = .bookmarks,
+        // Phase 1A: the Library opens on Settings by default in
+        // single-purpose mode (Bookmarks is hidden).
+        initialSection: LibrarySection = .settings,
         startsEditingBookmarks: Bool = false
     ) {
+        // Phase 1A (U06): never open the Library on a hidden section in
+        // single-purpose mode — fall back to Settings. (Covers stale
+        // callers such as the History/Bookmarks toolbar callbacks.) The
+        // editing flag only survives when the effective section really is
+        // Bookmarks; it must not leak into the Settings fallback.
+        let effectiveSection = AppProfile.effectiveLibrarySection(initialSection)
+        let effectiveStartsEditingBookmarks = AppProfile.effectiveStartsEditingBookmarks(
+            for: initialSection,
+            startsEditingBookmarks: startsEditingBookmarks
+        )
         if browserLayout.interfaceIdiom == .pad,
            browserLayout.chromeMode == .pad {
             sidebarCoordinator.showSection(
-                initialSection,
-                startsEditingBookmarks: startsEditingBookmarks
+                effectiveSection,
+                startsEditingBookmarks: effectiveStartsEditingBookmarks
             )
             return
         }
         
         let libraryController = LibraryViewController(
-            initialSection: initialSection,
+            initialSection: effectiveSection,
             isPrivateMode: tabManager.selectedTab?.isPrivate == true,
-            startsEditingBookmarks: startsEditingBookmarks,
+            startsEditingBookmarks: effectiveStartsEditingBookmarks,
             onClose: { [weak self] in
                 self?.dismiss(animated: true)
             }
@@ -79,19 +91,37 @@ extension BrowserViewController {
     }
     
     func toggleLibrary(section: LibrarySection) {
+        // Phase 1A (U06): every toggle goes through the shared Library
+        // mapping. A hidden section never toggles: it falls back to
+        // *showing* Settings instead. Toggling would close an already-open
+        // Settings — and the user never asked to toggle Settings, they
+        // asked for a hidden section — so fallback selection and toggling
+        // a visible, already-open section are deliberately different
+        // paths. (Previously the iPad branch passed the raw section
+        // straight to SidebarViewController.toggleSection, so a hidden
+        // section actually opened on iPad.)
+        let effectiveSection = AppProfile.effectiveLibrarySection(section)
         if browserLayout.interfaceIdiom == .pad,
            browserLayout.chromeMode == .pad {
-            (splitViewController as? SidebarViewController)?.toggleSection(section)
+            if effectiveSection != section {
+                (splitViewController as? SidebarViewController)?.showSection(effectiveSection)
+                return
+            }
+            (splitViewController as? SidebarViewController)?.toggleSection(effectiveSection)
             return
         }
         
         guard let navigationController = presentedViewController as? ContentModalNavigationController,
               let libraryController = navigationController.viewControllers.first as? LibraryViewController else {
-            presentLibrary(initialSection: section)
+            presentLibrary(initialSection: effectiveSection)
             return
         }
         
-        libraryController.toggleSection(section)
+        if effectiveSection != section {
+            libraryController.selectSection(effectiveSection)
+            return
+        }
+        libraryController.toggleSection(effectiveSection)
     }
     
     func presentWebsiteSettings() {

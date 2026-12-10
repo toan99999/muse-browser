@@ -206,10 +206,15 @@ extension BrowserViewController {
     }
     
     @objc func showTabOverviewKeyCommand(_ sender: UIKeyCommand) {
+        // Phase 1A: the keyboard shortcut no longer opens TabOverview in
+        // single-purpose mode (its menu entry is removed in
+        // ApplicationMenuBuilder). TabOverview is a rescue tool reached
+        // from the Library menu ("Open Sessions").
+        guard !AppProfile.isSinglePurpose else { return }
         guard !tabOverview.isTransitionRunning else {
             return
         }
-        
+
         setTabOverviewVisible(!tabOverview.isPresented, animated: true)
     }
     
