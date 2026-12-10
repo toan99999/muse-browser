@@ -25,6 +25,11 @@ on:
         required: false
         default: false
         type: boolean
+      strip_gecko_allowlist:
+        description: "T6 trial (opt-in): space-separated Gecko binaries to strip with -x when strip_gecko_symbols=true (default: XUL only — same as T5)"
+        required: false
+        default: 'XUL'
+        type: string
       engine_source_repo:
         description: "T3-X: repository holding the prebuilt engine release (e.g. toan99999/muse-browser). Empty = this repository."
         required: false
@@ -66,4 +71,5 @@ jobs:
       build_mode: ${{ inputs.build_mode || 'auto' }}
       build_omnijar: ${{ inputs.build_omnijar || false }}
       strip_gecko_symbols: ${{ inputs.strip_gecko_symbols || false }}
+      strip_gecko_allowlist: ${{ inputs.strip_gecko_allowlist || 'XUL' }}
       engine_source_repo: ${{ inputs.engine_source_repo || '' }}
