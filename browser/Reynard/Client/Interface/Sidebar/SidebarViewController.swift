@@ -152,26 +152,42 @@ final class SidebarViewController: UISplitViewController, UISplitViewControllerD
     // MARK: - Sections
     
     func showSection(_ section: LibrarySection, startsEditingBookmarks: Bool = false) {
+        // Phase 1A (U06): route through the shared Library mapping, so a
+        // hidden section (e.g. from the sidebar key commands or the
+        // SidebarCoordinator) shows the Settings fallback instead, and the
+        // editing flag only survives for a real Bookmarks section.
+        let effectiveSection = AppProfile.effectiveLibrarySection(section)
         setVisible(true)
         menuController.showSection(
-            section,
+            effectiveSection,
             animated: false,
-            startsEditingBookmarks: startsEditingBookmarks
+            startsEditingBookmarks: AppProfile.effectiveStartsEditingBookmarks(
+                for: section,
+                startsEditingBookmarks: startsEditingBookmarks
+            )
         )
     }
     
     func toggleSection(_ section: LibrarySection) {
-        guard section != .history || !contentController.sidebarContentIsPrivate else {
+        // Phase 1A (U06): a hidden section never toggles — it falls back
+        // to *showing* Settings (see BrowserViewController.toggleLibrary).
+        let effectiveSection = AppProfile.effectiveLibrarySection(section)
+        guard effectiveSection == section else {
+            showSection(effectiveSection)
+            return
+        }
+        guard effectiveSection != .history || !contentController.sidebarContentIsPrivate else {
             return
         }
         if isSidebarVisible,
-           menuController.shownSection == section {
+           menuController.shownSection == effectiveSection {
             setVisible(false)
             return
         }
         
-        showSection(section)
+        showSection(effectiveSection)
     }
+
     // MARK: - UISplitViewControllerDelegate
     
     func splitViewController(_ svc: UISplitViewController, willChangeTo displayMode: UISplitViewController.DisplayMode) {
