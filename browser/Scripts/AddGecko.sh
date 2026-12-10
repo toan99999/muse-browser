@@ -62,16 +62,32 @@ cp -fL "${GECKO_DIST_BIN}/XUL" "${FRAMEWORKS_DIR}/XUL"
 # Chỉ bật mặc định sau khi người dùng chấp thuận thay đổi chính sách giữ
 # symbol ngày 13/11/2026.
 STRIP_GECKO_SYMBOLS="${STRIP_GECKO_SYMBOLS:-0}"
+# T5 (10/12/2026): allowlist riêng (giống track ChatGPT) để lần thử đầu CHỈ
+# strip XUL. Trước đây case cứng trong vòng lặp ký strip cả XUL + 4 dylib
+# khi cờ bật (đó là phạm vi T6, không phải T5). T6 mở rộng bằng cách đặt
+# STRIP_GECKO_ALLOWLIST="XUL libGLESv2.dylib libgkcodecs.dylib
+# libmozavcodec.dylib libmozinference.dylib" — không sửa script.
+STRIP_GECKO_ALLOWLIST="${STRIP_GECKO_ALLOWLIST:-XUL}"
+if [ "${STRIP_GECKO_SYMBOLS}" = "1" ]; then
+	stripped=0
+	for strip_file in ${STRIP_GECKO_ALLOWLIST}; do
+		if [ -f "${FRAMEWORKS_DIR}/${strip_file}" ]; then
+			echo "AddGecko.sh: strip -x ${strip_file}"
+			xcrun strip -x "${FRAMEWORKS_DIR}/${strip_file}" || { echo "AddGecko.sh: ERROR: strip failed for ${strip_file}"; exit 1; }
+			stripped=$((stripped + 1))
+		else
+			echo "AddGecko.sh: ERROR: strip target missing: ${strip_file}"
+			exit 1
+		fi
+	done
+	if [ "${stripped}" = "0" ]; then
+		echo "AddGecko.sh: ERROR: STRIP_GECKO_SYMBOLS=1 but nothing was stripped"
+		exit 1
+	fi
+fi
 
 for file in "${FRAMEWORKS_DIR}/XUL" "${FRAMEWORKS_DIR}/"*.dylib; do
 	if [ -f "${file}" ]; then
-		if [ "${STRIP_GECKO_SYMBOLS}" = "1" ]; then
-			case "$(basename "${file}")" in
-				XUL|libGLESv2.dylib|libgkcodecs.dylib|libmozavcodec.dylib|libmozinference.dylib)
-					xcrun strip -x "${file}"
-					;;
-			esac
-		fi
 		codesign --force --sign "${SIGN_IDENTITY}" --preserve-metadata=identifier,entitlements "${file}"
 	fi
 done
