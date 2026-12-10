@@ -37,6 +37,11 @@ on:
         required: false
         default: false
         type: boolean
+      strip_gecko_allowlist:
+        description: "T6 trial (opt-in): space-separated Gecko binaries to strip with -x when strip_gecko_symbols=true (default: XUL only — same as T5)"
+        required: false
+        default: 'XUL'
+        type: string
       build_mode:
         description: "Build mode: auto (try prebuilt, fall back to full Gecko build), app-only (require a verified prebuilt; fail instead of falling back), engine-only (compile/resume the engine; skip app packaging)"
         required: false
@@ -669,14 +674,23 @@ jobs:
       # B.5 trial (opt-in, default off): when strip_gecko_symbols=true,
       # export STRIP_GECKO_SYMBOLS=1 so AddGecko.sh (Xcode build phase,
       # reads env from xcodebuild) strips local symbols (-x) from the
-      # allowlisted Gecko binaries (XUL only by default). When false the
+      # allowlisted Gecko binaries (default XUL only; T6 allowlist via the
+      # strip_gecko_allowlist input). When false the
       # variable is unset and AddGecko.sh defaults to 0 — normal build.
       - name: Enable Gecko strip (B.5 trial)
         if: ${{ inputs.strip_gecko_symbols && inputs.build_mode != 'engine-only' }}
+        env:
+          T6_STRIP_INPUT: ${{ inputs.strip_gecko_allowlist || 'XUL' }}
         run: |
-          echo "STRIP_GECKO_SYMBOLS=1" >> "$GITHUB_ENV"
-          echo "STRIP_GECKO_ALLOWLIST=XUL" >> "$GITHUB_ENV"
-          echo "B.5 trial: STRIP_GECKO_SYMBOLS=1 (allowlist default: XUL only)"
+          case "$T6_STRIP_INPUT" in
+            XUL|'XUL libGLESv2.dylib libgkcodecs.dylib libmozavcodec.dylib libmozinference.dylib') ;;
+            *)
+              printf '%s\n' '::error::strip_gecko_allowlist must be XUL or the exact T6 list'
+              exit 1
+              ;;
+          esac
+          printf 'STRIP_GECKO_SYMBOLS=1\nSTRIP_GECKO_ALLOWLIST=%s\n' "$T6_STRIP_INPUT" >> "$GITHUB_ENV"
+          printf 'B.5 trial: STRIP_GECKO_SYMBOLS=1 (allowlist: %s)\n' "$T6_STRIP_INPUT"
 
       - name: Restore executable bit on packaging scripts
         if: inputs.build_mode != 'engine-only'
@@ -975,14 +989,23 @@ jobs:
       # B.5 trial (opt-in, default off): when strip_gecko_symbols=true,
       # export STRIP_GECKO_SYMBOLS=1 so AddGecko.sh (Xcode build phase,
       # reads env from xcodebuild) strips local symbols (-x) from the
-      # allowlisted Gecko binaries (XUL only by default). When false the
+      # allowlisted Gecko binaries (default XUL only; T6 allowlist via the
+      # strip_gecko_allowlist input). When false the
       # variable is unset and AddGecko.sh defaults to 0 — normal build.
       - name: Enable Gecko strip (B.5 trial)
         if: ${{ inputs.strip_gecko_symbols }}
+        env:
+          T6_STRIP_INPUT: ${{ inputs.strip_gecko_allowlist || 'XUL' }}
         run: |
-          echo "STRIP_GECKO_SYMBOLS=1" >> "$GITHUB_ENV"
-          echo "STRIP_GECKO_ALLOWLIST=XUL" >> "$GITHUB_ENV"
-          echo "B.5 trial: STRIP_GECKO_SYMBOLS=1 (allowlist default: XUL only)"
+          case "$T6_STRIP_INPUT" in
+            XUL|'XUL libGLESv2.dylib libgkcodecs.dylib libmozavcodec.dylib libmozinference.dylib') ;;
+            *)
+              printf '%s\n' '::error::strip_gecko_allowlist must be XUL or the exact T6 list'
+              exit 1
+              ;;
+          esac
+          printf 'STRIP_GECKO_SYMBOLS=1\nSTRIP_GECKO_ALLOWLIST=%s\n' "$T6_STRIP_INPUT" >> "$GITHUB_ENV"
+          printf 'B.5 trial: STRIP_GECKO_SYMBOLS=1 (allowlist: %s)\n' "$T6_STRIP_INPUT"
 
       - name: Restore executable bit on packaging scripts
         run: chmod +x tools/release/build-app.sh tools/release/create-ipa.sh
