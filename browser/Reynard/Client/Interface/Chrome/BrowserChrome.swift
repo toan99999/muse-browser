@@ -570,9 +570,14 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
         )
     }
     
-    func configureLibraryMenus(onSelect: @escaping (LibrarySection) -> Void) {
-        topToolbar.configureLibraryMenus(onSelect: onSelect)
-        bottomToolbar.configureLibraryMenus(onSelect: onSelect)
+    func configureLibraryMenus(
+        onSelect: @escaping (LibrarySection) -> Void,
+        // Phase 1A: rescue entry — the Library ("Menu") long-press menu
+        // gains an "Open Sessions" action that opens TabOverview.
+        onShowTabOverview: (() -> Void)? = nil
+    ) {
+        topToolbar.configureLibraryMenus(onSelect: onSelect, onShowTabOverview: onShowTabOverview)
+        bottomToolbar.configureLibraryMenus(onSelect: onSelect, onShowTabOverview: onShowTabOverview)
     }
     
     func configureTabOverviewMenus(
@@ -645,6 +650,13 @@ final class BrowserChrome: UIView, UIGestureRecognizerDelegate {
     }
     
     private func performToolbarItem(_ item: ToolbarItem) {
+        // Phase 1A: items hidden from the regular UI must not fire even if
+        // a stale toolbar configuration still contains them. The rescue
+        // path opens TabOverview directly via setTabOverviewVisible, not
+        // through here.
+        if AppProfile.isSinglePurpose && AppProfile.hiddenToolbarItems.contains(item) {
+            return
+        }
         switch item {
         case .back: onBack?()
         case .forward: onForward?()
