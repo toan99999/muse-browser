@@ -18,16 +18,29 @@ struct GeneralSettingsSection {
         case appearance
     }
     
-    var rowCount: Int {
-        return Row.allCases.count
+    /// Rows actually shown. In single-purpose mode the Search, New Tab and
+    /// Homepage rows are hidden (Phase 1A): the preferences they edit are
+    /// migrated by `Prefs.migrateAppParityPreferencesIfNeeded()` and must
+    /// not be reachable to re-enable them. Every display/selection path
+    /// below uses this one list — never index `Row.allCases` directly —
+    /// so a tap can never open the wrong destination (GPT round 4, §4 P1.4).
+    private var displayedRows: [Row] {
+        if AppProfile.isSinglePurpose {
+            return Row.allCases.filter { $0 != .search && $0 != .newTab && $0 != .homepage }
+        }
+        return Row.allCases
     }
-    
+
+    var rowCount: Int {
+        return displayedRows.count
+    }
+
     func cell(at index: Int) -> UITableViewCell {
-        guard Row.allCases.indices.contains(index) else {
+        guard displayedRows.indices.contains(index) else {
             return UITableViewCell()
         }
-        
-        switch Row.allCases[index] {
+
+        switch displayedRows[index] {
         case .addons:
             return SettingsViewUtils.disclosureCell(title: NSLocalizedString("Add-ons", comment: ""))
         case .browsing:
@@ -46,12 +59,12 @@ struct GeneralSettingsSection {
     }
     
     func selectRow(at index: Int, from viewController: UIViewController) {
-        guard Row.allCases.indices.contains(index) else {
+        guard displayedRows.indices.contains(index) else {
             return
         }
-        
+
         let destination: UIViewController
-        switch Row.allCases[index] {
+        switch displayedRows[index] {
         case .addons:
             destination = AddonsPreferencesViewController()
         case .browsing:
