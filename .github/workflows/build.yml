@@ -678,18 +678,6 @@ jobs:
           echo "STRIP_GECKO_ALLOWLIST=XUL" >> "$GITHUB_ENV"
           echo "B.5 trial: STRIP_GECKO_SYMBOLS=1 (allowlist default: XUL only)"
 
-      # B.5 trial (opt-in, default off): when strip_gecko_symbols=true,
-      # export STRIP_GECKO_SYMBOLS=1 so AddGecko.sh (Xcode build phase,
-      # reads env from xcodebuild) strips local symbols (-x) from the
-      # allowlisted Gecko binaries (XUL only by default). When false the
-      # variable is unset and AddGecko.sh defaults to 0 — normal build.
-      - name: Enable Gecko strip (B.5 trial)
-        if: ${{ inputs.strip_gecko_symbols }}
-        run: |
-          echo "STRIP_GECKO_SYMBOLS=1" >> "$GITHUB_ENV"
-          echo "STRIP_GECKO_ALLOWLIST=XUL" >> "$GITHUB_ENV"
-          echo "B.5 trial: STRIP_GECKO_SYMBOLS=1 (allowlist default: XUL only)"
-
       - name: Restore executable bit on packaging scripts
         if: inputs.build_mode != 'engine-only'
         run: chmod +x tools/release/build-app.sh tools/release/create-ipa.sh
@@ -984,6 +972,18 @@ jobs:
       # qua web GitHub mat bit +x; build-app.sh/create-ipa.sh goi bang ./...
       # nen can chmod +x truoc khi chay. AddGecko.sh goi bang `sh` va
       # stage-omnijar.py goi bang `python3` nen khong can.
+      # B.5 trial (opt-in, default off): when strip_gecko_symbols=true,
+      # export STRIP_GECKO_SYMBOLS=1 so AddGecko.sh (Xcode build phase,
+      # reads env from xcodebuild) strips local symbols (-x) from the
+      # allowlisted Gecko binaries (XUL only by default). When false the
+      # variable is unset and AddGecko.sh defaults to 0 — normal build.
+      - name: Enable Gecko strip (B.5 trial)
+        if: ${{ inputs.strip_gecko_symbols }}
+        run: |
+          echo "STRIP_GECKO_SYMBOLS=1" >> "$GITHUB_ENV"
+          echo "STRIP_GECKO_ALLOWLIST=XUL" >> "$GITHUB_ENV"
+          echo "B.5 trial: STRIP_GECKO_SYMBOLS=1 (allowlist default: XUL only)"
+
       - name: Restore executable bit on packaging scripts
         run: chmod +x tools/release/build-app.sh tools/release/create-ipa.sh
 
