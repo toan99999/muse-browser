@@ -211,7 +211,42 @@ enum ApplicationMenuBuilder {
                 modifierFlags: [.alternate, .command]
             ),
         ]
-        
+
+        // Phase 1A (app parity): in single-purpose mode, tab/bookmark/
+        // history/reader/sidebar actions leave the menu and hardware-
+        // keyboard dispatch — `keyCommand(forInput:)` resolves through
+        // `keyCommands`, so removing them here removes both. The underlying
+        // methods stay: TabOverview remains reachable as a rescue tool from
+        // the Library menu, closing tabs stays possible from inside
+        // TabOverview, and Reader settings/exit stay reachable from the
+        // address-bar menu for an old Reader session.
+        if AppProfile.isSinglePurpose {
+            let hiddenActions: Set<Selector> = [
+                #selector(BrowserViewController.newTabKeyCommand(_:)),
+                #selector(BrowserViewController.newPrivateTabKeyCommand(_:)),
+                #selector(BrowserViewController.closeTabKeyCommand(_:)),
+                #selector(BrowserViewController.toggleReaderKeyCommand(_:)),
+                #selector(BrowserViewController.showTabOverviewKeyCommand(_:)),
+                #selector(BrowserViewController.toggleSidebarKeyCommand(_:)),
+                #selector(BrowserViewController.showHistoryKeyCommand(_:)),
+                #selector(BrowserViewController.reopenLastClosedTabKeyCommand(_:)),
+                #selector(BrowserViewController.showBookmarksKeyCommand(_:)),
+                #selector(BrowserViewController.addBookmarkKeyCommand(_:)),
+                #selector(BrowserViewController.editBookmarksKeyCommand(_:)),
+                #selector(BrowserViewController.previousTabKeyCommand(_:)),
+                #selector(BrowserViewController.nextTabKeyCommand(_:)),
+                #selector(BrowserViewController.selectTabKeyCommand(_:)),
+                #selector(BrowserViewController.closeOtherTabsKeyCommand(_:)),
+            ]
+            func filtered(_ commands: [UIKeyCommand]) -> [UIKeyCommand] {
+                commands.filter { !hiddenActions.contains($0.action) }
+            }
+            return (
+                filtered(fileCommands), filtered(editCommands), filtered(viewCommands),
+                filtered(historyCommands), filtered(bookmarksCommands), filtered(windowCommands)
+            )
+        }
+
         return (
             fileCommands, editCommands, viewCommands,
             historyCommands, bookmarksCommands, windowCommands
@@ -251,7 +286,11 @@ enum ApplicationMenuBuilder {
             identifier: UIMenu.Identifier("com.minh-ton.Reynard.ApplicationMenu.Bookmarks"),
             children: commands.bookmarks
         )
-        builder.insertSibling(bookmarksMenu, afterMenu: historyMenu.identifier)
+        // Phase 1A: the Bookmarks menu is empty in single-purpose mode
+        // (all three commands filtered above) — do not insert it.
+        if !commands.bookmarks.isEmpty {
+            builder.insertSibling(bookmarksMenu, afterMenu: historyMenu.identifier)
+        }
         
         builder.insertChild(UIMenu(title: "", options: .displayInline, children: commands.window), atEndOfMenu: .window)
     }

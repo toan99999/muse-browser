@@ -116,17 +116,25 @@ final class SidebarMenuViewController: UIViewController, UICollectionViewDelegat
         animated: Bool,
         startsEditingBookmarks: Bool = false
     ) {
+        // Phase 1A (U06): a tap on a hidden section in the sidebar menu
+        // shows the Settings fallback instead of the hidden section, and
+        // the editing flag only survives for a real Bookmarks section.
+        let effectiveSection = AppProfile.effectiveLibrarySection(section)
+        let effectiveStartsEditingBookmarks = AppProfile.effectiveStartsEditingBookmarks(
+            for: section,
+            startsEditingBookmarks: startsEditingBookmarks
+        )
         loadViewIfNeeded()
-        shownSection = section
+        shownSection = effectiveSection
         
-        let indexPath = dataSource.indexPath(for: section)
+        let indexPath = dataSource.indexPath(for: effectiveSection)
         if let indexPath {
             collectionView.selectItem(at: indexPath, animated: false, scrollPosition: [])
         }
         
         let viewController = makeSectionViewController(
-            for: section,
-            startsEditingBookmarks: startsEditingBookmarks
+            for: effectiveSection,
+            startsEditingBookmarks: effectiveStartsEditingBookmarks
         )
         navigationController?.setViewControllers([self, viewController], animated: animated)
         if let indexPath {

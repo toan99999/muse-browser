@@ -230,7 +230,7 @@ final class BrowserViewController: UIViewController {
         // (or https://muse.ai/), so forcing it back to the home page would
         // discard the chat the user had open.
         if let tab = tabManager.selectedTab, (tab.url ?? "").isEmpty {
-            tabManager.browse(to: "https://muse.ai", in: tab)
+            tabManager.browse(to: AppProfile.startURL, in: tab)
         }
         refreshAddressBar()
         homepageOverlayCoordinator.updatePresentation(animated: false)
@@ -484,9 +484,17 @@ final class BrowserViewController: UIViewController {
             }
         )
         
-        browserChrome.configureLibraryMenus { [weak self] section in
-            self?.presentLibrary(initialSection: section)
-        }
+        browserChrome.configureLibraryMenus(
+            onSelect: { [weak self] section in
+                self?.presentLibrary(initialSection: section)
+            },
+            // Phase 1A: TabOverview is the rescue tool for getting back to
+            // the main chat from a popup/secondary tab; it is reached from
+            // the Library ("Menu") long-press menu as "Open Sessions".
+            onShowTabOverview: { [weak self] in
+                self?.setTabOverviewVisible(true, animated: true)
+            }
+        )
         browserChrome.configureRecentlyClosedTabsMenu(
             isAvailable: { [weak self] in
                 guard let self else {

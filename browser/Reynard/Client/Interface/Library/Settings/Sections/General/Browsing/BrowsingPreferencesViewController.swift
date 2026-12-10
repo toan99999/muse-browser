@@ -35,6 +35,17 @@ final class BrowsingPreferencesViewController: SettingsTableViewController {
         case pageZoom
         case reader
     }
+
+    /// Content rows actually shown. In single-purpose mode the Reader row
+    /// is hidden (Phase 1A); the Reader entry/exit for an old session stays
+    /// reachable from the address-bar menu. Every display/selection path
+    /// below uses this one list.
+    private var displayedContentRows: [ContentRow] {
+        if AppProfile.isSinglePurpose {
+            return ContentRow.allCases.filter { $0 != .reader }
+        }
+        return ContentRow.allCases
+    }
     
     private enum LinksRow: CaseIterable {
         case openLinksInExternalApps
@@ -79,7 +90,7 @@ final class BrowsingPreferencesViewController: SettingsTableViewController {
         case .previews:
             return PreviewsRow.allCases.count
         case .content:
-            return ContentRow.allCases.count
+            return displayedContentRows.count
         case .links:
             return LinksRow.allCases.count
         }
@@ -119,11 +130,11 @@ final class BrowsingPreferencesViewController: SettingsTableViewController {
                 return cell
             }
         case .content:
-            guard ContentRow.allCases.indices.contains(indexPath.row) else {
+            guard displayedContentRows.indices.contains(indexPath.row) else {
                 return UITableViewCell()
             }
             let cell = SettingsTableViewCell(style: .default, reuseIdentifier: nil)
-            switch ContentRow.allCases[indexPath.row] {
+            switch displayedContentRows[indexPath.row] {
             case .allWebsites:
                 cell.textLabel?.text = NSLocalizedString("Request Desktop Website", comment: "")
             case .pageZoom:
@@ -165,10 +176,10 @@ final class BrowsingPreferencesViewController: SettingsTableViewController {
         case .previews:
             return
         case .content:
-            guard ContentRow.allCases.indices.contains(indexPath.row) else {
+            guard displayedContentRows.indices.contains(indexPath.row) else {
                 return
             }
-            switch ContentRow.allCases[indexPath.row] {
+            switch displayedContentRows[indexPath.row] {
             case .allWebsites:
                 navigationController?.pushViewController(RequestDesktopWebsitePreferencesViewController(), animated: true)
             case .pageZoom:

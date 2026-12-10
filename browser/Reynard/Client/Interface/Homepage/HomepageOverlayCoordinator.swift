@@ -66,11 +66,17 @@ final class HomepageOverlayCoordinator {
     // MARK: - State
     
     func isHomepageTab(_ tab: Tab) -> Bool {
+        // Phase 1A (app parity): the Homepage never presents in
+        // single-purpose mode — this is gate 1 of 2 (see
+        // `homepagePresentation` for the address-bar-focus gate).
+        guard !AppProfile.isSinglePurpose else {
+            return false
+        }
         guard tab.state.loadError == nil,
               showsHomepageForBlankTabs || tab.state.showsStartupHomepage else {
             return false
         }
-        
+
         return isBlankTab(tab)
     }
     
@@ -204,6 +210,13 @@ final class HomepageOverlayCoordinator {
     // MARK: - Presentation Resolution
     
     private var homepagePresentation: HomepagePresentation? {
+        // Phase 1A (app parity): no Homepage overlay at all in
+        // single-purpose mode. This is gate 2 of 2: even with
+        // `isHomepageTab` false, the address-bar-focus branch below would
+        // otherwise still present the overlay (GPT round 4, §2.1).
+        guard !AppProfile.isSinglePurpose else {
+            return nil
+        }
         guard let delegate,
               !delegate.isHomepageShowingFullscreenMedia else {
             return nil
@@ -343,7 +356,10 @@ extension HomepageOverlayCoordinator: AddressBarSearchDelegate {
     
     func addressBarDidBeginEditing(_ addressBar: AddressBar) {
         overlayCoordinator.clearAddressBarScrollDismissal(for: .homepage)
-        presentationIntent = isSelectedTabBlankPage ? .inactive : .addressBarFocus
+        // Phase 1A: never arm the Homepage presentation intent in
+        // single-purpose mode. Address-bar editing itself keeps working;
+        // only the Homepage overlay trigger is suppressed.
+        presentationIntent = AppProfile.isSinglePurpose ? .inactive : (isSelectedTabBlankPage ? .inactive : .addressBarFocus)
         updatePresentation(animated: true)
     }
     

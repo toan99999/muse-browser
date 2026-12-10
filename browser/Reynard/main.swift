@@ -74,6 +74,12 @@ private func configureSandboxExtension() {
 }
 
 LocalizationBundle.activate()
+
+// Phase 1A (app parity): one-time migration of startup-related preferences
+// (opening screen → last tab, new tab → app origin). Must run before any
+// BrowserViewController is created, so it lands before createInitialTab.
+Prefs.migrateAppParityPreferencesIfNeeded()
+
 JITController.shared.start()
 
 if #unavailable(iOS 14.0),

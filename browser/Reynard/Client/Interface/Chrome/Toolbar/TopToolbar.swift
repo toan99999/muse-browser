@@ -304,10 +304,14 @@ final class TopToolbar: UIView {
         )
     }
     
-    func configureLibraryMenus(onSelect: @escaping (LibrarySection) -> Void) {
+    func configureLibraryMenus(
+        onSelect: @escaping (LibrarySection) -> Void,
+        onShowTabOverview: (() -> Void)? = nil
+    ) {
         buttonMenus.installLibraryMenus(
             on: [sidebarButton, button(for: .library)],
-            onSelect: onSelect
+            onSelect: onSelect,
+            onShowTabOverview: onShowTabOverview
         )
     }
     

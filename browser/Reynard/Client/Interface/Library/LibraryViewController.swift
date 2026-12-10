@@ -14,11 +14,25 @@ final class LibraryViewController: UITabBarController, UITabBarControllerDelegat
     private let onClose: (() -> Void)?
     
     private var visibleSections: [LibrarySection] {
+        // Phase 1A: only Settings and Downloads in single-purpose mode,
+        // Settings first (the Library opens on Settings by default).
+        if AppProfile.isSinglePurpose {
+            return [.settings, .downloads]
+        }
         return isPrivateMode ? LibrarySection.allCases.filter { $0 != .history } : LibrarySection.allCases
     }
     
     func toggleSection(_ section: LibrarySection) {
-        guard let index = visibleSections.firstIndex(of: section) else {
+        // Phase 1A (U06): a hidden section never toggles and never
+        // silently no-ops — it falls back to *selecting* Settings (the
+        // Library stays open if Settings is already shown). Toggling a
+        // visible section keeps its close-if-selected behaviour.
+        let effectiveSection = AppProfile.effectiveLibrarySection(section)
+        guard effectiveSection == section else {
+            selectSection(effectiveSection)
+            return
+        }
+        guard let index = visibleSections.firstIndex(of: effectiveSection) else {
             return
         }
         guard index != selectedIndex else {
@@ -29,11 +43,28 @@ final class LibraryViewController: UITabBarController, UITabBarControllerDelegat
         updateNavigationTitle()
         removeNavigationActionsIfNeeded()
     }
+
+    /// Shows the given section without toggle semantics: if it is already
+    /// selected, the Library stays open on it. Used for the hidden-section
+    /// fallback (see toggleSection), where closing an already-open
+    /// Settings would be a surprise.
+    func selectSection(_ section: LibrarySection) {
+        let effectiveSection = AppProfile.effectiveLibrarySection(section)
+        guard let index = visibleSections.firstIndex(of: effectiveSection),
+              index != selectedIndex else {
+            return
+        }
+        selectedIndex = index
+        updateNavigationTitle()
+        removeNavigationActionsIfNeeded()
+    }
     
     // MARK: - Lifecycle
     
     init(
-        initialSection: LibrarySection = .bookmarks,
+        // Phase 1A: the Library opens on Settings by default in
+        // single-purpose mode (Bookmarks is hidden).
+        initialSection: LibrarySection = .settings,
         isPrivateMode: Bool = false,
         startsEditingBookmarks: Bool = false,
         onClose: (() -> Void)? = nil
@@ -89,7 +120,9 @@ final class LibraryViewController: UITabBarController, UITabBarControllerDelegat
     
     private func installSections() {
         setViewControllers(makeViewControllers(), animated: false)
-        let selectedSection = visibleSections.contains(initialSection) ? initialSection : .bookmarks
+        // Phase 1A: fall back to the first visible section (Settings in
+        // single-purpose mode) instead of .bookmarks, which may be hidden.
+        let selectedSection = visibleSections.contains(initialSection) ? initialSection : (visibleSections.first ?? .bookmarks)
         selectedIndex = visibleSections.firstIndex(of: selectedSection) ?? 0
     }
     
