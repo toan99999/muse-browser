@@ -10,6 +10,7 @@ TARGET="aarch64-apple-ios"
 USE_SCCACHE=false
 AUTO_CLOBBER=false
 DISABLE_JEMALLOC=false
+CONFIGURE_ONLY=false
 
 for arg in "$@"; do
 	case "$arg" in
@@ -21,6 +22,9 @@ for arg in "$@"; do
 			;;
 		--disable-jemalloc)
 			DISABLE_JEMALLOC=true
+			;;
+		--configure-only)
+			CONFIGURE_ONLY=true
 			;;
 	esac
 done
@@ -50,6 +54,8 @@ fi
 	echo "ac_add_options --enable-rust-simd"
 	echo "ac_add_options --enable-lto"
 	echo "ac_add_options --disable-debug"
+	# C.2b trial: line-tables-only debug info (unconditional).
+	echo "ac_add_options --enable-debug-symbols=-gline-tables-only"
 	echo "ac_add_options --disable-tests"
 	echo "ac_add_options --enable-bootstrap"
 	if [ "$USE_SCCACHE" = true ]; then
@@ -69,7 +75,13 @@ if ! rustup target list | grep -q "^$TARGET (installed)"; then
 fi
 
 cd "$FIREFOX_DIR"
-./mach build
+if [ "$CONFIGURE_ONLY" = true ]; then
+	echo "=== .mozconfig (configure-only) ==="
+	cat "$FIREFOX_DIR/.mozconfig"
+	./mach configure
+else
+	./mach build
+fi
 
 rm "$FIREFOX_DIR/.mozconfig"
 if [ -f "$FIREFOX_DIR/.mozconfig.bak" ]; then
