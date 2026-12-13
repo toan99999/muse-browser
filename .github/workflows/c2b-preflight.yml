@@ -160,14 +160,23 @@ jobs:
               if re.search(r'DEBUG|LTO|TARGET_', line):
                   print(line)
           def get(key):
-              # matches 'KEY': 'value', "KEY": "value", substs['KEY'] = 'value',
-              # and boolean/number forms
-              m = re.search(r"['\"]" + key + r"['\"]\]?\s*[:=]\s*(?:['\"]([^'\"]*)['\"]|(True|False|1|0)\b)", text)
+              # config.status carries several forms across Gecko versions:
+              #   'KEY': 'value' / 'KEY': 1 / 'KEY': ['-flag']
+              #   substs['KEY'] = 'value' / defines['KEY'] = 1
+              #   KEY = 'value' / KEY = ['-flag'] / KEY = None
+              # Capture the raw value text (quoted string, list, number,
+              # True/False/None) for the exact key; the lookbehind and the
+              # required quote/bracket/colon right after the key keep
+              # MOZ_DEBUG from matching MOZ_DEBUG_SYMBOLS etc.
+              m = re.search(
+                  r"(?<![\w])['\"]?" + key + r"['\"]?\]?\s*[:=]\s*"
+                  r"(\[[^\]]*\]|'[^']*'|\"[^\"]*\"|True|False|None|\d+)",
+                  text)
               if not m:
                   return None
-              return m.group(1) if m.group(1) is not None else m.group(2)
+              return m.group(1).strip('\'"')
           def truthy(v):
-              return v is not None and v not in ('', '0', 'False')
+              return v is not None and v not in ('', '0', 'False', 'None')
           failures = []
           v = get('MOZ_DEBUG_SYMBOLS')
           print('MOZ_DEBUG_SYMBOLS =', v)
