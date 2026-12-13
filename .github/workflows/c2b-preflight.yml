@@ -170,11 +170,17 @@ jobs:
               # MOZ_DEBUG from matching MOZ_DEBUG_SYMBOLS etc.
               m = re.search(
                   r"(?<![\w])['\"]?" + key + r"['\"]?\]?\s*[:=]\s*"
-                  r"(\[[^\]]*\]|'[^']*'|\"[^\"]*\"|True|False|None|\d+)",
+                  r"(\[[^\]]*\]|\w+\('[^']*'\)|\w+\(\"[^\"]*\"\)"
+                  r"|'[^']*'|\"[^\"]*\"|True|False|None|\d+)",
                   text)
               if not m:
                   return None
-              return m.group(1).strip('\'"')
+              v = m.group(1)
+              # unwrap CPU('aarch64') / OS('iOS') style values
+              w = re.match(r"\w+\((.*)\)$", v)
+              if w:
+                  v = w.group(1)
+              return v.strip('\'"')
           def truthy(v):
               return v is not None and v not in ('', '0', 'False', 'None')
           failures = []
@@ -192,7 +198,7 @@ jobs:
               failures.append(f'TARGET_CPU != aarch64 ({v})')
           v = get('TARGET_OS')
           print('TARGET_OS =', v)
-          if v != 'ios':
+          if (v or '').lower() != 'ios':
               failures.append(f'TARGET_OS != ios ({v})')
           v = get('MOZ_LTO')
           print('MOZ_LTO =', v)
