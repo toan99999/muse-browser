@@ -91,6 +91,19 @@ jobs:
             ~/.mozbuild
           key: buildcache-gecko-deps-${{ env.VARIANT }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}
 
+      # Build_args hash, same formula as build.yml, so the objdir
+      # restore key below matches the key the engine job saves.
+      - name: Hash build args for cache key
+        id: build_args_hash
+        run: |
+          set -euo pipefail
+          hash="$(printf '%s' '${{ inputs.build_args }}' | shasum -a 256 | cut -c1-16)"
+          if ! printf '%s' "$hash" | grep -Eq '^[0-9a-f]{16}$'; then
+            echo "::error::build_args hash is not 16 lowercase hex chars: '$hash'"
+            exit 1
+          fi
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+
       # ĐIỀU KIỆN BẮT BUỘC (GPT): chỉ export khi restore EXACT key thành
       # công (cache-hit=true). Partial cache (restore-keys fallback) báo
       # cache-hit=false -> fail ngay, không export engine dở dang.
@@ -99,7 +112,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: engine/firefox/obj-aarch64-apple-ios
-          key: gecko-objdir-${{ env.VARIANT }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
+          key: gecko-objdir-${{ env.VARIANT }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
 
       - name: Verify exact objdir cache hit
         if: steps.gecko_objdir.outputs.cache-hit != 'true'
