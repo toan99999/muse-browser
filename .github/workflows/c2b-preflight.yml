@@ -12,6 +12,13 @@ name: C.2b Preflight (configure only)
 
 on:
   workflow_dispatch:
+  # GitHub's Actions UI cannot dispatch a workflow_dispatch-only
+  # workflow that exists solely on a non-default branch, so pushes to
+  # the trial branch also run the preflight. Trial branch only; this
+  # file never lands on main.
+  push:
+    branches:
+      - c2b-trial-line-tables
 
 permissions:
   contents: read
