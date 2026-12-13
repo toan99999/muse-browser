@@ -551,10 +551,12 @@ jobs:
         with:
           path: engine/firefox/obj-aarch64-apple-ios
           key: gecko-objdir-${{ matrix.variant }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
+          # C.2b trial: clean objdir. The two broader restore-keys
+          # (prefix without file hash / old key format) are dropped so
+          # this branch can never restore the control objdir; only
+          # same-hash partials (this trial's own) may resume.
           restore-keys: |
             gecko-objdir-partial-${{ matrix.variant }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}-
-            gecko-objdir-${{ matrix.variant }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-
-            gecko-objdir-${{ matrix.variant }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
 
       # B.3: timeout GIỮ 330 phút (quyết định user 11:28 07/12 theo GPT
       # vòng 1 — KHÔNG hạ xuống 285: ChatGPT attempt 2 Build Gecko đã mất
@@ -602,6 +604,84 @@ jobs:
         with:
           path: engine/firefox/obj-aarch64-apple-ios
           key: gecko-objdir-${{ matrix.variant }}-${{ runner.arch }}-xcode-26.6-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
+
+      # C.2b trial: create dSYMs for XUL + the four T6 dylibs right
+      # after the engine build, while the .o files dsymutil needs are
+      # still in the objdir. Engine-only runs only; the symbol asset is
+      # separate from the prebuilt and carries ENGINE_ID + UUIDs +
+      # SHA-256 manifest for later atos verification.
+      - name: Create Gecko dSYMs (C.2b trial)
+        if: inputs.build_mode == 'engine-only'
+        run: |
+          set -euo pipefail
+          DIST="engine/firefox/obj-aarch64-apple-ios/dist/bin"
+          OUT="gecko-symbols-$ENGINE_ID"
+          mkdir -p "$OUT"
+          for bin in XUL libGLESv2.dylib libgkcodecs.dylib libmozavcodec.dylib libmozinference.dylib; do
+            test -f "$DIST/$bin"
+            dsymutil "$DIST/$bin" -o "$OUT/$bin.dSYM"
+            dwarfdump --uuid "$DIST/$bin" "$OUT/$bin.dSYM"
+            du -sh "$OUT/$bin.dSYM"
+          done
+          python3 - "$DIST" "$OUT" "$ENGINE_ID" "${{ matrix.variant }}" <<'PYEOF'
+          import hashlib, json, os, subprocess, sys
+          dist, out, engine_id, variant = sys.argv[1:5]
+          def sha256(path):
+              h = hashlib.sha256()
+              with open(path, 'rb') as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b''):
+                      h.update(chunk)
+              return h.hexdigest()
+          def uuids(path):
+              r = subprocess.run(['dwarfdump', '--uuid', path],
+                                 capture_output=True, text=True)
+              return [line.split()[1] for line in r.stdout.splitlines()
+                      if line.startswith('UUID:')]
+          entries = {}
+          for name in ['XUL', 'libGLESv2.dylib', 'libgkcodecs.dylib',
+                       'libmozavcodec.dylib', 'libmozinference.dylib']:
+              bin_path = os.path.join(dist, name)
+              dwarf = os.path.join(out, name + '.dSYM', 'Contents',
+                                   'Resources', 'DWARF', name)
+              entries[name] = {
+                  'binary_uuids': uuids(bin_path),
+                  'dsym_uuids': uuids(os.path.join(out, name + '.dSYM')),
+                  'binary_size': os.path.getsize(bin_path),
+                  'binary_sha256': sha256(bin_path),
+                  'dwarf_size': os.path.getsize(dwarf),
+                  'dwarf_sha256': sha256(dwarf),
+              }
+              assert entries[name]['binary_uuids'] == entries[name]['dsym_uuids'], \
+                  f"UUID mismatch for {name}"
+          assert entries['XUL']['dwarf_size'] > 1_000_000, \
+              'XUL DWARF suspiciously small - dsymutil collected nothing?'
+          manifest = {'engine_id': engine_id, 'variant': variant,
+                      'binaries': entries}
+          with open(os.path.join(out, 'symbols-manifest.json'), 'w') as f:
+              json.dump(manifest, f, indent=2, sort_keys=True)
+              f.write('\n')
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PYEOF
+
+      - name: Upload Gecko symbols (C.2b trial)
+        if: inputs.build_mode == 'engine-only'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gecko-symbols-${{ env.ENGINE_ID }}
+          path: gecko-symbols-${{ env.ENGINE_ID }}
+          if-no-files-found: error
+
+      # C.2b trial measurement: sizes vs control, recorded in log.
+      - name: Measure engine outputs (C.2b trial)
+        if: inputs.build_mode == 'engine-only'
+        run: |
+          set -euo pipefail
+          DIST="engine/firefox/obj-aarch64-apple-ios/dist/bin"
+          echo "ENGINE_ID=$ENGINE_ID variant=${{ matrix.variant }}"
+          ls -la "$DIST/XUL" "$DIST/libGLESv2.dylib" "$DIST/libgkcodecs.dylib" "$DIST/libmozavcodec.dylib" "$DIST/libmozinference.dylib"
+          du -sh engine/firefox/obj-aarch64-apple-ios
+          sccache --show-stats || true
+          df -h
 
       # Drop Gecko's continuously-changing profile logs and the llama.cpp
       # build dir before the partial save: tar fails with "file changed as

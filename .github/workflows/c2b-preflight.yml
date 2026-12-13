@@ -1,0 +1,202 @@
+# C.2b trial preflight (trial branch only — do not merge to main).
+#
+# Configure-only check before the 5.5h engine build: same checkout,
+# Xcode, Rust, brew deps, Gecko submodule + update + patches, deps
+# cache, sccache and mozconfig generation path as the engine job in
+# build.yml, but stops after ./mach configure and asserts the
+# resulting config.status actually carries the line-tables debug
+# configuration. Dispatch from the trial branch; do not push to the
+# branch between this preflight and the engine-only dispatch, or the
+# checked SHA no longer matches the built SHA.
+name: C.2b Preflight (configure only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Configure-only preflight
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_VERSION: standard
+      SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
+      # Expected trial ENGINE_ID (formula B with the unconditional
+      # line-tables flag in build-gecko.sh). Control is
+      # 8c532a5bc01a85211ba7c065cd839590696f044f03ef8547bbf1fd0e0804c3d1.
+      EXPECTED_ENGINE_ID: 47cbb42c30d0dec4aac4345fe98ee7842ac96b3ef01f69befafe50effb397a15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: false
+
+      - name: Record checkout SHA and toolchain
+        run: |
+          git rev-parse HEAD
+          xcodebuild -version || true
+          sw_vers || true
+
+      - name: Set up latest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '26.6'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Hash Rust toolchain for cache
+        id: rust_toolchain
+        run: echo "hash=$(rustc -Vv | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      # Same brew deps as the engine job (build.yml Install build
+      # dependencies), so configure probes the same compiler paths.
+      - name: Install build dependencies
+        run: |
+          brew install python@3.12 lld cbindgen llvm
+          echo "$(brew --prefix python@3.12)/libexec/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize Gecko submodule
+        run: |
+          git submodule update --init --depth 1 engine/firefox
+
+      - name: Update Gecko source
+        run: ./tools/development/update-gecko.sh
+
+      - name: Apply Gecko patches
+        run: ./tools/development/apply-patches.sh
+
+      # Restore-only: preflight must not write engine caches.
+      - name: Restore Gecko dependency cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.mozbuild
+          key: buildcache-gecko-deps-standard-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}
+          restore-keys: |
+            buildcache-gecko-deps-standard-${{ steps.rust_toolchain.outputs.hash }}-
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Warm up sccache
+        run: |
+          for i in 1 2 3; do
+            if sccache --show-stats >/dev/null 2>&1; then
+              echo "sccache server is up (attempt $i)"
+              exit 0
+            fi
+            echo "sccache not responding (attempt $i), retrying in 10s..."
+            sleep 10
+          done
+          echo "::warning::sccache server did not respond after 3 attempts; continuing with local-compiler fallback"
+
+      # ID separation proof: recompute ENGINE_ID exactly as the
+      # resolve job in build.yml does and assert it is the trial ID,
+      # not the control ID.
+      - name: Assert trial ENGINE_ID
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="$(tr -d '\000\r' < engine/release.txt | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+          GECKO_COMMIT="$(git ls-remote https://github.com/mozilla-firefox/firefox "refs/tags/${RELEASE_TAG}^{}" | cut -f1)"
+          if [ -z "$GECKO_COMMIT" ]; then
+            GECKO_COMMIT="$(git ls-remote https://github.com/mozilla-firefox/firefox "refs/tags/${RELEASE_TAG}" | cut -f1)"
+          fi
+          PATCH_HASH="$(find patches -type f | LC_ALL=C sort | xargs shasum -a 256 | shasum -a 256 | cut -d' ' -f1)"
+          MOZCONFIG_NORM="$(grep -o 'ac_add_options --[^"]*' tools/development/build-gecko.sh | LC_ALL=C sort | tr '\n' ';')"
+          TOOLCHAIN_PIN="xcode-26.6/macos-26/rust-stable"
+          build_args='--use-sccache --auto-clobber'
+          fingerprint="$(printf 'gecko-commit=%s\npatches-sha256=%s\nmozconfig-normalized=%s build_args=%s\ntoolchain=%s\nrelease-tag=%s\n' "$GECKO_COMMIT" "$PATCH_HASH" "$MOZCONFIG_NORM" "$build_args" "$TOOLCHAIN_PIN" "$RELEASE_TAG")"
+          ENGINE_ID="$(printf '%s' "$fingerprint" | shasum -a 256 | cut -d' ' -f1)"
+          echo "release_tag=$RELEASE_TAG gecko_commit=$GECKO_COMMIT"
+          echo "patches=$PATCH_HASH"
+          echo "mozconfig-normalized=$MOZCONFIG_NORM"
+          echo "ENGINE_ID=$ENGINE_ID"
+          echo "EXPECTED=$EXPECTED_ENGINE_ID"
+          if [ "$ENGINE_ID" != "$EXPECTED_ENGINE_ID" ]; then
+            echo "::error::ENGINE_ID $ENGINE_ID != expected trial ID $EXPECTED_ENGINE_ID — branch content drifted from the reviewed trial diff."
+            exit 1
+          fi
+
+      # Same env as the Build Gecko step; same build args plus
+      # --configure-only, so the generated .mozconfig is byte-identical
+      # to the engine job's (script prints it to the log).
+      - name: Configure Gecko (configure only)
+        env:
+          CC: clang
+          CXX: clang++
+          LD: ld64.lld
+          MOZ_NOSPAM: "1"
+          CARGO_INCREMENTAL: "0"
+        run: ./tools/development/build-gecko.sh --use-sccache --auto-clobber --configure-only
+
+      - name: Assert config.status debug configuration
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import re, sys
+          path = 'engine/firefox/obj-aarch64-apple-ios/config.status'
+          text = open(path).read()
+          print('=== config.status lines matching DEBUG|LTO|TARGET_ ===')
+          for line in text.splitlines():
+              if re.search(r'DEBUG|LTO|TARGET_', line):
+                  print(line)
+          def get(key):
+              # matches 'KEY': 'value', "KEY": "value", substs['KEY'] = 'value',
+              # and boolean/number forms
+              m = re.search(r"['\"]" + key + r"['\"]\]?\s*[:=]\s*(?:['\"]([^'\"]*)['\"]|(True|False|1|0)\b)", text)
+              if not m:
+                  return None
+              return m.group(1) if m.group(1) is not None else m.group(2)
+          def truthy(v):
+              return v is not None and v not in ('', '0', 'False')
+          failures = []
+          v = get('MOZ_DEBUG_SYMBOLS')
+          print('MOZ_DEBUG_SYMBOLS =', v)
+          if not truthy(v):
+              failures.append('MOZ_DEBUG_SYMBOLS not enabled')
+          v = get('MOZ_DEBUG_FLAGS')
+          print('MOZ_DEBUG_FLAGS =', v)
+          if not v or '-gline-tables-only' not in v:
+              failures.append('MOZ_DEBUG_FLAGS lacks -gline-tables-only')
+          v = get('TARGET_CPU')
+          print('TARGET_CPU =', v)
+          if v != 'aarch64':
+              failures.append(f'TARGET_CPU != aarch64 ({v})')
+          v = get('TARGET_OS')
+          print('TARGET_OS =', v)
+          if v != 'ios':
+              failures.append(f'TARGET_OS != ios ({v})')
+          v = get('MOZ_LTO')
+          print('MOZ_LTO =', v)
+          if not truthy(v):
+              failures.append('MOZ_LTO not enabled (control has --enable-lto)')
+          v = get('MOZ_DEBUG')
+          print('MOZ_DEBUG =', v)
+          if truthy(v):
+              failures.append('MOZ_DEBUG enabled (control has --disable-debug)')
+          if failures:
+              for f in failures:
+                  print('::error::' + f)
+              sys.exit(1)
+          print('config.status assertions PASS')
+          PYEOF
+
+      - name: Upload config.status evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: c2b-preflight-config-status
+          path: engine/firefox/obj-aarch64-apple-ios/config.status
+          if-no-files-found: warn
