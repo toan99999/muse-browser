@@ -21,14 +21,14 @@ on:
         default: false
         type: boolean
       strip_gecko_symbols:
-        description: "B.5 trial (opt-in): strip local symbols (-x) from Gecko binaries in AddGecko.sh (XUL only by default); off = normal build"
+        description: "Strip local symbols (-x) from Gecko binaries in AddGecko.sh (default ON since Phase 1A+T6 acceptance 2026-12-13; uncheck for an unstripped build)"
         required: false
-        default: false
+        default: true
         type: boolean
       strip_gecko_allowlist:
-        description: "T6 trial (opt-in): space-separated Gecko binaries to strip with -x when strip_gecko_symbols=true (default: XUL only — same as T5)"
+        description: "Space-separated Gecko binaries to strip with -x when strip_gecko_symbols=true (default: T6 list — XUL + 4 dylibs)"
         required: false
-        default: 'XUL'
+        default: 'XUL libGLESv2.dylib libgkcodecs.dylib libmozavcodec.dylib libmozinference.dylib'
         type: string
       engine_source_repo:
         description: "T3-X: repository holding the prebuilt engine release (e.g. toan99999/muse-browser). Empty = this repository."
