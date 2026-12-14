@@ -1,9 +1,9 @@
 diff --git a/widget/uikit/GeckoEditableSupport.mm b/widget/uikit/GeckoEditableSupport.mm
 new file mode 100644
-index 000000000000..bbf470155ef7
+index 000000000000..d4d186746023
 --- /dev/null
 +++ b/widget/uikit/GeckoEditableSupport.mm
-@@ -0,0 +1,4351 @@
+@@ -0,0 +1,4362 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
@@ -252,9 +252,9 @@ index 000000000000..bbf470155ef7
 +- (void)_transpose;
 +@end
 +
-+@interface ChildView (TextDrag)
-+- (void)setupTextDragInteractions;
-+- (void)teardownTextDragInteractions;
++@interface ChildView (DragDrop)
++- (void)setupDragDropInteractions;
++- (void)teardownDragDropInteractions;
 +@end
 +
 +@interface ChildView (PasswordAutofill)
@@ -1672,7 +1672,7 @@ index 000000000000..bbf470155ef7
 +  mEditable.mReadOnlyTextInteraction.textInput = self;
 +  mEditable.mReadOnlyTextInteraction.delegate = self;
 +
-+  [self setupTextDragInteractions];
++  [self setupDragDropInteractions];
 +  [self updateTextInteractions];
 +
 +  if (NSString* name = KeyboardDismissalNotificationName()) {
@@ -1694,7 +1694,7 @@ index 000000000000..bbf470155ef7
 +  [self teardownAutofill];
 +  [self textStyleMenuDidHide:nil];
 +  [self cancelAutoscroll];
-+  [self teardownTextDragInteractions];
++  [self teardownDragDropInteractions];
 +  [NSObject cancelPreviousPerformRequestsWithTarget:self];
 +  [mEditable.mTextInteractionAssistantDelegate detach];
 +
@@ -1875,7 +1875,7 @@ index 000000000000..bbf470155ef7
 +
 +- (void)updateSelectionActivation {
 +  id<GeckoTextInteractionAssistant> assistant = [self interactionAssistant];
-+  BOOL dragging = mEditable.mTextDragSession || mEditable.mTextDropSession;
++  BOOL dragging = mEditable.mTextDragSession || mEditable.mDropSession;
 +  BOOL shouldActivate = !dragging && [self isTextSelectable];
 +  if (shouldActivate) {
 +    shouldActivate = [self isFirstResponder] && self.selectedTextRange;
@@ -3774,7 +3774,7 @@ index 000000000000..bbf470155ef7
 +
 +- (void)updateEditMenu {
 +  if (![self isFirstResponder] || mEditable.mTextDragSession ||
-+      mEditable.mTextDropSession) {
++      mEditable.mDropSession) {
 +    [[self selectionCommandController] hideSelectionCommands];
 +  }
 +
@@ -4299,10 +4299,21 @@ index 000000000000..bbf470155ef7
 +    return nil;
 +  }
 +
++  BOOL acceptsLoginCredentials =
++      [mEditable.mAutofillField[@"acceptsLoginCredentials"] boolValue];
++  if (!acceptsLoginCredentials) {
++    if (@available(iOS 15.0, *)) {
++    } else {
++      // Before iOS 15, any context is treated as a login field, which makes
++      // third-party keyboards fall back to the system keyboard.
++      return nil;
++    }
++  }
++
 +  // https://github.com/WebKit/WebKit/blob/f82ca57ad9b7224c783cac937d15415af50d380f/Source/WebKit/UIProcess/ios/WKContentViewInteraction.mm#L11803
 +  NSMutableDictionary* context = [NSMutableDictionary
 +      dictionaryWithDictionary:@{@"_WKAutofillContextVersion" : @2}];
-+  if ([mEditable.mAutofillField[@"acceptsLoginCredentials"] boolValue]) {
++  if (acceptsLoginCredentials) {
 +    context[@"_acceptsLoginCredentials"] = @YES;
 +  }
 +
