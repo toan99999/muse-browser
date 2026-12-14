@@ -14,9 +14,10 @@ import Foundation
 ///
 /// The fork is an app shell for one origin, not a general-purpose browser.
 /// `isSinglePurpose` gates the Phase 1A UI trimming: the Homepage never
-/// presents, tab/bookmark/history/reader items leave the regular toolbar,
-/// Library shows only Settings and Downloads, and TabOverview survives
-/// only as a rescue tool (reached from the Library menu as "Open Sessions").
+/// presents, new-tab/bookmark/history/reader items leave the regular
+/// toolbar, and Library shows only Settings and Downloads. TabOverview
+/// stays on the toolbar (restored 2026-12-14) and is also reachable from
+/// the Library menu as "Open Sessions".
 enum AppProfile {
     /// This fork is a single-purpose app shell.
     static let isSinglePurpose = true
@@ -29,7 +30,7 @@ enum AppProfile {
     /// they are filtered out wherever the toolbar is configured or rendered,
     /// so an old stored configuration cannot bring them back.
     static let hiddenToolbarItems: Set<ToolbarItem> = [
-        .newTab, .tabOverview, .reader, .history, .bookmarks, .addBookmark,
+        .newTab, .reader, .history, .bookmarks, .addBookmark,
     ]
 
     /// Library sections hidden from the regular UI in single-purpose mode.
