@@ -52,6 +52,11 @@ on:
         required: false
         default: ''
         type: string
+      seed_mode:
+        description: "Seed reuse: cold-only (default, safe: no objdir restore at all, cold build seeds a fresh objdir) or auto (exact/prefix/partial restore with manifest guards)"
+        required: false
+        default: cold-only
+        type: string
 
 # Workflow này giữ contents: read. Publish Prebuilt Engine KHÔNG làm ở đây:
 # reusable workflow không thể tự nâng quyền vượt workflow gọi nó
@@ -59,6 +64,7 @@ on:
 # .github/workflows/publish-engine.yml (B.1, có contents: write riêng).
 permissions:
   contents: read
+  actions: read
 
 jobs:
   # P2 (GPT vong 2 hang 8 + Gemini): gop prepare + resolve-engine thanh
@@ -213,8 +219,15 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.resolve.outputs.matrix) }}
     env:
-      SCCACHE_GHA_ENABLED: "true"
+      # Incremental-prod (2026-12-16): sccache GHA backend OFF. Measured
+      # 0/810 hits on a cold build while its thousands of small entries
+      # flooded the 10 GB pool and the objdir seed was evicted/lost
+      # (run #70 cache save failed, publish #14 cache miss). Local-disk
+      # sccache remains as compiler wrapper, bounded to 2G; mozconfig
+      # unchanged, so ENGINE_ID (formula B) does not change.
+      SCCACHE_GHA_ENABLED: "false"
       SCCACHE_GHA_VERSION: ${{ matrix.sccache_namespace }}
+      SCCACHE_CACHE_SIZE: "2G"
       # If the sccache backend blips mid-build, fall back to the local
       # compiler instead of failing a multi-hour build.
       SCCACHE_IGNORE_SERVER_IO_ERROR: "1"
@@ -483,6 +496,625 @@ jobs:
           fi
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
 
+      # Incremental-prod v2: seed manifest + guarded mtime normalize.
+      # Diagnosis 2026-12-15: AUTOCLOBBER deletes a restored objdir
+      # because fresh checkout mtimes are newer than the objdir
+      # CLOBBER time. GPT review 2026-12-16 guards: normalize ONLY
+      # confirmed-identical inputs (ignored/generated untouched),
+      # structural/configure delta = clean build, provenance mismatch
+      # = clean, normalize error rolls back then clean. Partial
+      # objdirs carry a same-input marker, never a seed manifest.
+      - name: Install seed tools
+        if: steps.prebuilt.outputs.prebuilt_ok != 'true'
+        run: |
+          cat > "$RUNNER_TEMP/seed_tools.py" <<'SEED_TOOLS_EOF'
+          #!/usr/bin/env python3
+          """Seed manifest + guarded mtime normalization for incremental Gecko builds.
+
+          Schema 3 (GPT review round 2, 2026-12-16). Safety rules:
+          - Normalize ONLY the confirmed-identical input set: tracked files
+            (git ls-files) minus delta, plus untracked patched files whose record
+            is identical to the seed. Ignored/generated files are never touched.
+          - Incremental ONLY for pure content edits of existing regular files.
+            Added/deleted/renamed/symlink/state/mode changes, or configure /
+            generator input changes, force a clean build (exit 3; the workflow
+            deletes the restored objdir, source timestamps were not touched).
+          - Provenance mismatch also forces clean (exit 3). A normalize error
+            mid-way rolls back every touched mtime (exit 4; workflow deletes the
+            objdir). If rollback itself fails, exit 5 and the workflow must fail
+            rather than build on a dirty state.
+          - A seed is usable only with schema 2, all required fields, and
+            complete=true stamped after a successful build + manifest embed.
+          - Partial objdirs carry a partial marker, never a seed manifest. They
+            resume ONLY the identical input hash; anything else is clean. A
+            partial is never a cross-patch seed and never publishable.
+
+          Exit codes (normalize): 0 incremental-ready or no seed/no objdir
+          (cold build as before), 3 clean-build-required (objdir must be
+          deleted by caller, source untouched), 4 normalize failed but rolled
+          back (objdir must be deleted), 5 rollback failed (caller must fail).
+          """
+          import argparse
+          import hashlib
+          import json
+          import os
+          import re
+          import stat
+          import subprocess
+          import sys
+          import time
+
+          MANIFEST_NAME = ".reynard-seed-manifest.json"
+          PARTIAL_NAME = ".reynard-partial.json"
+          OBJDIR_BASENAME = "obj-aarch64-apple-ios"
+          EXCLUDE_PREFIXES = (OBJDIR_BASENAME + "/", ".venv/", ".git/")
+          SCHEMA = 3
+
+          PROVENANCE_KEYS = (
+              "gecko_head", "release_txt", "variant", "build_args", "runner_arch",
+              "xcode_version", "sdk_version", "sdk_path", "clang_version",
+              "rust_toolchain_hash", "cc", "cxx", "ld",
+              "mozconfig_sha256", "build_gecko_sh_sha256",
+              "apply_patches_sh_sha256", "objdir_rel",
+          )
+          REQUIRED_MANIFEST_KEYS = (
+              "schema", "complete", "created_utc", "files",
+          ) + PROVENANCE_KEYS
+
+          # Closed allowlist (GPT round 2): incremental ONLY for pure content
+          # edits of these source extensions. Makefile.in, config/rules.mk,
+          # gen_buildid.py, build.rs, headers generators, everything else:
+          # clean build. Add an extension only with proof it cannot change
+          # the build graph or generated inputs.
+          INCREMENTAL_EXTS = (".cpp", ".h", ".mm")
+
+
+          def sha256_file(path):
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+
+          def file_record(root, rel):
+              path = os.path.join(root, rel)
+              try:
+                  st = os.lstat(path)
+              except FileNotFoundError:
+                  return {"state": "absent"}
+              if stat.S_ISLNK(st.st_mode):
+                  return {"state": "symlink", "target": os.readlink(path),
+                          "mode": oct(stat.S_IMODE(st.st_mode))}
+              if not stat.S_ISREG(st.st_mode):
+                  return {"state": "other", "mode": oct(stat.S_IMODE(st.st_mode))}
+              return {"state": "file", "sha256": sha256_file(path),
+                      "mode": oct(stat.S_IMODE(st.st_mode))}
+
+
+          def git_status_paths(root):
+              """Paths differing from HEAD (modified/added/deleted/untracked).
+
+              Ignored files are excluded by git status itself; they are also
+              never in the normalize set (see confirmed_input_set).
+              """
+              out = subprocess.run(
+                  ["git", "-C", root, "status", "--porcelain=v1", "-z",
+                   "--untracked-files=all"],
+                  capture_output=True, check=True).stdout
+              entries = out.split(b"\0")
+              paths = []
+              i = 0
+              while i < len(entries):
+                  entry = entries[i]
+                  i += 1
+                  if len(entry) < 4:
+                      continue
+                  xy = entry[:2].decode("utf-8", "replace")
+                  path = entry[3:].decode("utf-8", "surrogateescape")
+                  if "R" in xy or "C" in xy:
+                      if i < len(entries):
+                          src = entries[i].decode("utf-8", "surrogateescape")
+                          i += 1
+                          paths.append(src)
+                  paths.append(path)
+              return [p for p in paths
+                      if not p.startswith(EXCLUDE_PREFIXES) and p != MANIFEST_NAME]
+
+
+          def git_tracked_paths(root):
+              out = subprocess.run(["git", "-C", root, "ls-files", "-z"],
+                                   capture_output=True, check=True).stdout
+              return [p.decode("utf-8", "surrogateescape")
+                      for p in out.split(b"\0") if p]
+
+
+          def effective_mozconfig(build_args, sccache_bin):
+              """Replicate the .mozconfig build-gecko.sh actually writes.
+
+              Keep byte-identical with tools/development/build-gecko.sh; the
+              smoke test diffs the option lines against that script.
+              """
+              lines = [
+                  "ac_add_options --enable-application=mobile/ios",
+                  "ac_add_options --target=aarch64-apple-ios",
+                  "ac_add_options --enable-ios-target=13.0",
+                  "ac_add_options --enable-optimize",
+                  "ac_add_options --enable-release",
+                  "ac_add_options --enable-rust-simd",
+                  "ac_add_options --enable-lto",
+                  "ac_add_options --disable-debug",
+                  "ac_add_options --disable-tests",
+                  "ac_add_options --enable-bootstrap",
+                  f"ac_add_options --with-ccache={sccache_bin}",
+                  f"mk_add_options 'export RUSTC_WRAPPER={sccache_bin}'",
+                  "mk_add_options AUTOCLOBBER=1",
+              ]
+              if "--disable-jemalloc" in build_args.split():
+                  lines.append("ac_add_options --disable-jemalloc")
+              return "\n".join(lines) + "\n"
+
+
+          def mozconfig_sha256(build_args, sccache_bin):
+              return hashlib.sha256(
+                  effective_mozconfig(build_args, sccache_bin).encode()).hexdigest()
+
+
+          def cmd_manifest(args):
+              root = args.firefox_dir
+              head = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"],
+                                    capture_output=True, text=True,
+                                    check=True).stdout.strip()
+              files = {}
+              for rel in sorted(set(git_status_paths(root))):
+                  files[rel] = file_record(root, rel)
+              manifest = {
+                  "schema": SCHEMA,
+                  "complete": False,
+                  "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                  "gecko_head": head,
+                  "release_txt": open(args.release_txt).read().strip()
+                  if os.path.exists(args.release_txt) else "",
+                  "variant": args.variant,
+                  "build_args": args.build_args,
+                  "runner_arch": args.runner_arch,
+                  "xcode_version": args.xcode_version,
+                  "sdk_version": args.sdk_version,
+                  "sdk_path": args.sdk_path,
+                  "clang_version": args.clang_version,
+                  "rust_toolchain_hash": args.rust_toolchain_hash,
+                  "cc": args.cc,
+                  "cxx": args.cxx,
+                  "ld": args.ld,
+                  "mozconfig_sha256": mozconfig_sha256(args.build_args, args.sccache_bin),
+                  "build_gecko_sh_sha256": sha256_file(args.build_gecko_sh),
+                  "apply_patches_sh_sha256": sha256_file(args.apply_patches_sh),
+                  "objdir_rel": OBJDIR_BASENAME,
+                  "files": files,
+              }
+              with open(args.out, "w") as f:
+                  json.dump(manifest, f, indent=1, sort_keys=True)
+              print(f"seed manifest: schema={SCHEMA} complete=false "
+                    f"gecko_head={head} variant={args.variant} "
+                    f"build_args={args.build_args!r} changed_files={len(files)} "
+                    f"-> {args.out}")
+              return 0
+
+
+          def validate_manifest(m, label):
+              """Return list of schema problems (empty = valid)."""
+              problems = []
+              if not isinstance(m, dict):
+                  return [f"{label}: not a JSON object"]
+              for k in REQUIRED_MANIFEST_KEYS:
+                  if k not in m:
+                      problems.append(f"{label}: missing required field {k}")
+              if m.get("schema") != SCHEMA:
+                  problems.append(f"{label}: schema={m.get('schema')!r} != {SCHEMA}")
+              if not isinstance(m.get("files"), dict):
+                  problems.append(f"{label}: files is not an object")
+              else:
+                  for rel, rec in m["files"].items():
+                      if not isinstance(rec, dict) or "state" not in rec:
+                          problems.append(f"{label}: bad file record {rel}")
+                          break
+                      if rel.startswith("/") or rel.startswith("../"):
+                          problems.append(f"{label}: unsafe path {rel}")
+                          break
+              if m.get("objdir_rel") != OBJDIR_BASENAME:
+                  problems.append(f"{label}: objdir_rel={m.get('objdir_rel')!r}")
+              return problems
+
+
+          def classify_delta(seed_files, cur_files):
+              """Return (delta_paths, structural_reasons).
+
+              Incremental is allowed only when every delta is a pure content
+              edit of an existing regular file with unchanged mode and a
+              non-configure/generator path.
+              """
+              delta = set()
+              structural = []
+              for rel in sorted(set(seed_files) | set(cur_files)):
+                  s = seed_files.get(rel)
+                  c = cur_files.get(rel)
+                  if s == c:
+                      continue
+                  delta.add(rel)
+                  if not rel.endswith(INCREMENTAL_EXTS):
+                      structural.append(f"not in incremental allowlist: {rel}")
+                  elif s is None:
+                      structural.append(f"added: {rel}")
+                  elif c is None:
+                      structural.append(f"removed-from-patch-set: {rel}")
+                  elif s.get("state") != "file" or c.get("state") != "file":
+                      structural.append(
+                          f"state-change {s.get('state')}->{c.get('state')}: {rel}")
+                  elif s.get("mode") != c.get("mode"):
+                      structural.append(f"mode-change: {rel}")
+              return delta, structural
+
+
+          def confirmed_input_set(root, seed_files, cur_files, delta):
+              """Files proven identical to the seed; the only normalize targets.
+
+              Tracked files not in delta are identical to HEAD, and gecko_head
+              provenance already matched, so they are identical to the seed.
+              Untracked patched files count only when their record is identical
+              in both manifests. Ignored/generated files are in neither set.
+              """
+              targets = set()
+              for rel in git_tracked_paths(root):
+                  if rel not in delta and not rel.startswith(EXCLUDE_PREFIXES):
+                      targets.add(rel)
+              for rel in set(seed_files) & set(cur_files):
+                  if rel not in delta and seed_files[rel].get("state") == "file":
+                      targets.add(rel)
+              return targets
+
+
+          def normalize_targets(root, targets, clobber_mtime):
+              """Touch targets to clobber_mtime; rollback all on any error.
+
+              Returns (normalized_count, error_or_None, rollback_ok).
+              """
+              touched = []  # (path, orig_atime, orig_mtime)
+              try:
+                  for rel in sorted(targets):
+                      path = os.path.join(root, rel)
+                      try:
+                          st = os.lstat(path)
+                      except FileNotFoundError:
+                          continue
+                      if st.st_mtime <= clobber_mtime:
+                          continue
+                      touched.append((path, st.st_atime, st.st_mtime))
+                      os.utime(path, (clobber_mtime, clobber_mtime),
+                               follow_symlinks=False)
+              except OSError as e:
+                  rollback_ok = True
+                  for path, atime, mtime in reversed(touched):
+                      try:
+                          os.utime(path, (atime, mtime), follow_symlinks=False)
+                      except OSError:
+                          rollback_ok = False
+                  return len(touched), e, rollback_ok
+              return len(touched), None, True
+
+
+          def write_pending(path, pending):
+              if path:
+                  with open(path, "w") as f:
+                      json.dump(sorted(pending), f)
+
+
+          def safe_rel(rel):
+              return (isinstance(rel, str) and rel and not rel.startswith("/")
+                      and not rel.startswith("../") and "/../" not in rel)
+
+
+          def cmd_verify_exact(args):
+              """Exact-hit gate: seed must prove complete + provenance +
+              effective config before Build Gecko may be skipped or the
+              objdir exported. Exit 0 usable, 3 not usable (delete objdir)."""
+              root, objdir = args.firefox_dir, args.objdir
+              if not os.path.isdir(objdir):
+                  print("verify-exact: no objdir; not usable")
+                  return 3
+              current = json.load(open(args.current_manifest))
+              problems = validate_manifest(current, "current manifest")
+              seed_path = os.path.join(objdir, MANIFEST_NAME)
+              if not os.path.exists(seed_path):
+                  problems.append("exact-hit objdir has no seed manifest")
+                  seed = {}
+              else:
+                  try:
+                      seed = json.load(open(seed_path))
+                  except (OSError, ValueError) as e:
+                      problems.append(f"unreadable seed manifest ({e})")
+                      seed = {}
+                  problems += validate_manifest(seed, "seed manifest")
+                  if seed.get("complete") is not True:
+                      problems.append("seed manifest complete is not true")
+                  bc = seed.get("build_complete")
+                  if not isinstance(bc, dict) or bc.get("input_hash") != args.input_hash:
+                      problems.append("seed build_complete marker missing or "
+                                      "input_hash mismatch")
+                  mismatches = [k for k in PROVENANCE_KEYS
+                                if seed.get(k) != current.get(k)]
+                  for k in mismatches:
+                      problems.append(f"provenance mismatch {k}: "
+                                      f"seed={seed.get(k)!r} current={current.get(k)!r}")
+                  delta, structural = classify_delta(seed.get("files", {}),
+                                                     current.get("files", {}))
+                  if delta:
+                      problems.append(f"exact-hit seed files differ from current "
+                                      f"input: {sorted(delta)[:20]}")
+              if not os.path.isfile(os.path.join(objdir, "dist", "bin", "XUL")):
+                  problems.append("objdir dist/bin/XUL missing")
+              if problems:
+                  for pr in problems:
+                      print(f"verify-exact: {pr}")
+                  print("verify-exact: NOT usable for skip/export; clean build")
+                  return 3
+              print("verify-exact: seed complete, provenance + effective config "
+                    "match, build_complete input_hash OK; usable")
+              return 0
+
+
+          def cmd_normalize(args):
+              start = time.time()
+              root = args.firefox_dir
+              objdir = args.objdir
+              # Path sanity: objdir must be exactly <firefox>/<OBJDIR_BASENAME>.
+              if (os.path.basename(os.path.normpath(objdir)) != OBJDIR_BASENAME
+                      or os.path.realpath(os.path.dirname(os.path.normpath(objdir)))
+                      != os.path.realpath(root)):
+                  print(f"seed normalize: objdir path {objdir!r} is not "
+                        f"<firefox>/{OBJDIR_BASENAME}; refusing, clean build")
+                  return 3
+              if not os.path.isdir(objdir):
+                  print("seed normalize: no objdir restored; cold build as before")
+                  return 0
+              clobber_path = os.path.join(objdir, "CLOBBER")
+              if not os.path.exists(clobber_path):
+                  print("seed normalize: objdir has no CLOBBER file; "
+                        "clean build required")
+                  return 3
+              clobber_mtime = os.stat(clobber_path).st_mtime
+              current = json.load(open(args.current_manifest))
+              problems = validate_manifest(current, "current manifest")
+              if problems:
+                  for p in problems:
+                      print(f"seed normalize: {p}")
+                  print("seed normalize: clean build required")
+                  return 3
+
+              partial_path = os.path.join(objdir, PARTIAL_NAME)
+              seed_path = os.path.join(objdir, MANIFEST_NAME)
+              if os.path.exists(partial_path):
+                  # Partial: resume only the identical input set, never a seed.
+                  try:
+                      partial = json.load(open(partial_path))
+                  except (OSError, ValueError) as e:
+                      print(f"seed normalize: unreadable partial marker ({e}); "
+                            "clean build required")
+                      return 3
+                  if (partial.get("input_hash") != args.input_hash
+                          or partial.get("gecko_head") != current["gecko_head"]
+                          or partial.get("variant") != current["variant"]
+                          or partial.get("build_args") != current["build_args"]):
+                      print("seed normalize: partial objdir input does not match "
+                            "current input; partial is same-input only, "
+                            "clean build required")
+                      return 3
+                  pending = partial.get("pending_delta", [])
+                  if (not isinstance(pending, list)
+                          or not all(safe_rel(r) for r in pending)):
+                      print("seed normalize: partial pending_delta invalid; "
+                            "clean build required")
+                      return 3
+                  # GPT round 2 blocker 1: delta files whose objects may still
+                  # be stale seed-A objects (timeout before they compiled)
+                  # must stay fresh across every retry until a build succeeds.
+                  targets = confirmed_input_set(root, {}, {}, set(pending))
+                  write_pending(args.pending_out, pending)
+                  n, err, rb = normalize_targets(root, targets, clobber_mtime)
+                  if err is not None:
+                      print(f"seed normalize: partial resume normalize failed "
+                            f"({err}); rolled back={rb}")
+                      return 4 if rb else 5
+                  print(f"seed normalize: partial resume same-input OK, "
+                        f"pending_delta_kept_fresh={len(pending)}, "
+                        f"normalized={n} tracked files, "
+                        f"elapsed={time.time() - start:.1f}s")
+                  return 0
+
+              if not os.path.exists(seed_path):
+                  print("seed normalize: restored objdir has NO seed manifest "
+                        "(predates incremental support or partial without "
+                        "marker); clean build required")
+                  return 3
+              try:
+                  seed = json.load(open(seed_path))
+              except (OSError, ValueError) as e:
+                  print(f"seed normalize: unreadable seed manifest ({e}); "
+                        "clean build required")
+                  return 3
+              problems = validate_manifest(seed, "seed manifest")
+              if seed.get("complete") is not True:
+                  problems.append("seed manifest: complete is not true "
+                                  "(not stamped after a successful build)")
+              if problems:
+                  for p in problems:
+                      print(f"seed normalize: {p}")
+                  print("seed normalize: clean build required")
+                  return 3
+              mismatches = [k for k in PROVENANCE_KEYS
+                            if seed.get(k) != current.get(k)]
+              if mismatches:
+                  for k in mismatches:
+                      print(f"seed normalize: provenance mismatch {k}: "
+                            f"seed={seed.get(k)!r} current={current.get(k)!r}")
+                  print("seed normalize: clean build required")
+                  return 3
+
+              delta, structural = classify_delta(seed["files"], current["files"])
+              print(f"seed normalize: provenance OK gecko_head={seed['gecko_head']} "
+                    f"seed_changed_files={len(seed['files'])} "
+                    f"current_changed_files={len(current['files'])} "
+                    f"delta_files={len(delta)}")
+              for rel in sorted(delta)[:100]:
+                  print(f"  delta: {rel}")
+              if structural:
+                  for reason in structural[:100]:
+                      print(f"  structural: {reason}")
+                  print("seed normalize: structural/configure delta is not "
+                        "incremental in v1; clean build required, "
+                        "source timestamps untouched")
+                  return 3
+
+              write_pending(args.pending_out, delta)
+              targets = confirmed_input_set(root, seed["files"],
+                                            current["files"], delta)
+              n, err, rb = normalize_targets(root, targets, clobber_mtime)
+              if err is not None:
+                  print(f"seed normalize: normalize failed mid-way ({err}) after "
+                        f"{n} files; rolled back={rb}; clean build required")
+                  return 4 if rb else 5
+              print(f"seed normalize: normalized={n} confirmed-identical files "
+                    f"to CLOBBER mtime, delta_files_kept_fresh={len(delta)}, "
+                    f"elapsed={time.time() - start:.1f}s")
+              return 0
+
+
+          def cmd_stamp(args):
+              """Mark a manifest complete; called only after a successful build
+              and a successful embed copy. Any failure exits nonzero."""
+              with open(args.manifest) as f:
+                  m = json.load(f)
+              problems = validate_manifest(m, "manifest to stamp")
+              if problems:
+                  for p in problems:
+                      print(f"seed stamp: {p}", file=sys.stderr)
+                  return 1
+              with open(args.build_complete) as f:
+                  bc = json.load(f)
+              if bc.get("input_hash") != args.input_hash:
+                  print("seed stamp: build_complete input_hash mismatch",
+                        file=sys.stderr)
+                  return 1
+              m["build_complete"] = bc
+              m["complete"] = True
+              m["stamped_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+              tmp = args.manifest + ".tmp"
+              with open(tmp, "w") as f:
+                  json.dump(m, f, indent=1, sort_keys=True)
+              os.replace(tmp, args.manifest)
+              print(f"seed stamp: complete=true -> {args.manifest}")
+              return 0
+
+
+          def cmd_partial_marker(args):
+              marker = {
+                  "schema": SCHEMA,
+                  "partial": True,
+                  "input_hash": args.input_hash,
+                  "gecko_head": args.gecko_head,
+                  "variant": args.variant,
+                  "build_args": args.build_args,
+                  "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                  "pending_delta": (json.load(open(args.pending_file))
+                                    if args.pending_file
+                                    and os.path.exists(args.pending_file) else []),
+              }
+              with open(args.out, "w") as f:
+                  json.dump(marker, f, indent=1, sort_keys=True)
+              print(f"partial marker: input_hash={args.input_hash} -> {args.out}")
+              return 0
+
+
+          def main():
+              p = argparse.ArgumentParser()
+              sub = p.add_subparsers(dest="cmd", required=True)
+              m = sub.add_parser("manifest")
+              m.add_argument("--firefox-dir", required=True)
+              m.add_argument("--out", required=True)
+              m.add_argument("--release-txt", required=True)
+              m.add_argument("--variant", required=True)
+              m.add_argument("--build-args", required=True)
+              m.add_argument("--runner-arch", required=True)
+              m.add_argument("--xcode-version", required=True)
+              m.add_argument("--sdk-version", required=True)
+              m.add_argument("--sdk-path", required=True)
+              m.add_argument("--sccache-bin", required=True)
+              m.add_argument("--clang-version", required=True)
+              m.add_argument("--rust-toolchain-hash", required=True)
+              m.add_argument("--cc", required=True)
+              m.add_argument("--cxx", required=True)
+              m.add_argument("--ld", required=True)
+              m.add_argument("--build-gecko-sh", required=True)
+              m.add_argument("--apply-patches-sh", required=True)
+              m.set_defaults(fn=cmd_manifest)
+              n = sub.add_parser("normalize")
+              n.add_argument("--firefox-dir", required=True)
+              n.add_argument("--objdir", required=True)
+              n.add_argument("--current-manifest", required=True)
+              n.add_argument("--input-hash", required=True)
+              n.add_argument("--pending-out")
+              n.set_defaults(fn=cmd_normalize)
+              v = sub.add_parser("verify-exact")
+              v.add_argument("--firefox-dir", required=True)
+              v.add_argument("--objdir", required=True)
+              v.add_argument("--current-manifest", required=True)
+              v.add_argument("--input-hash", required=True)
+              v.set_defaults(fn=cmd_verify_exact)
+              s = sub.add_parser("stamp")
+              s.add_argument("--manifest", required=True)
+              s.add_argument("--build-complete", required=True)
+              s.add_argument("--input-hash", required=True)
+              s.set_defaults(fn=cmd_stamp)
+              pm = sub.add_parser("partial-marker")
+              pm.add_argument("--out", required=True)
+              pm.add_argument("--input-hash", required=True)
+              pm.add_argument("--gecko-head", required=True)
+              pm.add_argument("--variant", required=True)
+              pm.add_argument("--build-args", required=True)
+              pm.add_argument("--pending-file")
+              pm.set_defaults(fn=cmd_partial_marker)
+              args = p.parse_args()
+              return args.fn(args)
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          SEED_TOOLS_EOF
+          python3 -m py_compile "$RUNNER_TEMP/seed_tools.py"
+
+      - name: Generate seed manifest
+        if: steps.prebuilt.outputs.prebuilt_ok != 'true'
+        env:
+          MATRIX_VARIANT: ${{ matrix.variant }}
+          MATRIX_BUILD_ARGS: ${{ matrix.build_args }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/seed_tools.py" manifest \
+            --firefox-dir engine/firefox \
+            --out "$RUNNER_TEMP/seed-manifest.json" \
+            --release-txt engine/release.txt \
+            --variant "$MATRIX_VARIANT" \
+            --build-args="$MATRIX_BUILD_ARGS" \
+            --runner-arch "${{ runner.arch }}" \
+            --xcode-version "${{ steps.xcode_version.outputs.version }}" \
+            --sdk-version "$(xcrun --show-sdk-version)" \
+            --sdk-path "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            --sccache-bin "${SCCACHE_PATH:-$(command -v sccache)}" \
+            --clang-version "$(clang --version | head -n 1)" \
+            --rust-toolchain-hash "${{ steps.rust_toolchain.outputs.hash }}" \
+            --cc clang --cxx clang++ --ld ld64.lld \
+            --build-gecko-sh tools/development/build-gecko.sh \
+            --apply-patches-sh tools/development/apply-patches.sh
+
       - name: Restore Gecko objdir cache
         id: gecko_objdir
         if: steps.prebuilt.outputs.prebuilt_ok != 'true'
@@ -495,9 +1127,52 @@ jobs:
             gecko-objdir-partial-${{ matrix.variant }}-${{ runner.arch }}-xcode-27.2-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}-
             gecko-objdir-${{ matrix.variant }}-${{ runner.arch }}-xcode-27.2-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-
 
+      # Exact-hit gate (GPT round 2 item 3): complete manifest +
+      # provenance + effective config must verify before the objdir
+      # may skip Build Gecko or be exported. Failure deletes it.
+      - name: Verify exact-hit seed before skip/export
+        id: verify_exact
+        if: steps.prebuilt.outputs.prebuilt_ok != 'true' && inputs.seed_mode != 'cold-only' && steps.gecko_objdir.outputs.cache-hit == 'true'
+        run: |
+          set +e
+          python3 "$RUNNER_TEMP/seed_tools.py" verify-exact             --firefox-dir engine/firefox             --objdir engine/firefox/obj-aarch64-apple-ios             --current-manifest "$RUNNER_TEMP/seed-manifest.json"             --input-hash "${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}"
+          rc=$?
+          set -e
+          if [ "$rc" = "0" ]; then
+            echo "usable=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::exact-hit seed NOT usable (rc=$rc); deleting objdir, clean build"
+            rm -rf engine/firefox/obj-aarch64-apple-ios
+            echo "usable=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Normalize source mtimes from seed manifest
+        if: steps.prebuilt.outputs.prebuilt_ok != 'true' && inputs.seed_mode != 'cold-only' && steps.gecko_objdir.outputs.cache-hit != 'true'
+        run: |
+          echo "objdir cache-hit=${{ steps.gecko_objdir.outputs.cache-hit }} matched-key=${{ steps.gecko_objdir.outputs.cache-matched-key }}"
+          set +e
+          python3 "$RUNNER_TEMP/seed_tools.py" normalize \
+            --firefox-dir engine/firefox \
+            --objdir engine/firefox/obj-aarch64-apple-ios \
+            --current-manifest "$RUNNER_TEMP/seed-manifest.json" \
+            --input-hash "${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}"             --pending-out "$RUNNER_TEMP/pending-delta.json"
+          rc=$?
+          set -e
+          case "$rc" in
+            0) echo "seed normalize: incremental-ready or cold build" ;;
+            3|4)
+              echo "::warning::seed normalize requires clean build (rc=$rc); deleting restored objdir"
+              rm -rf engine/firefox/obj-aarch64-apple-ios
+              ;;
+            *)
+              echo "::error::seed normalize failed unrecoverably (rc=$rc); refusing to build on dirty state"
+              exit 1
+              ;;
+          esac
+
       - name: Build Gecko
         id: gecko_build
-        if: steps.gecko_objdir.outputs.cache-hit != 'true' && steps.prebuilt.outputs.prebuilt_ok != 'true'
+        if: steps.prebuilt.outputs.prebuilt_ok != 'true' && (inputs.seed_mode == 'cold-only' || steps.gecko_objdir.outputs.cache-hit != 'true' || steps.verify_exact.outputs.usable != 'true')
         # B.3 — Timeout GIỮ 330 phút (quyết định user 11:28 07/12 theo GPT
         # vòng 1 — KHÔNG hạ xuống 285: attempt 2 Build Gecko đã mất
         # 278m18s, hạ xuống 285 chỉ còn dư 6m42s, dễ timeout oan rồi rerun
@@ -522,12 +1197,106 @@ jobs:
             done ) &
           SAMPLER_PID=$!
           trap 'kill $SAMPLER_PID 2>/dev/null || true' EXIT
-          ./tools/development/build-gecko.sh ${{ matrix.build_args }}
+          set -o pipefail
+          ./tools/development/build-gecko.sh ${{ matrix.build_args }} 2>&1 | tee gecko-build.log
           kill $SAMPLER_PID 2>/dev/null || true
+          python3 -c "import json,os,time; json.dump({'input_hash': '${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}', 'engine_id': os.environ.get('ENGINE_ID',''), 'completed_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, open(os.environ['RUNNER_TEMP'] + '/build-complete.json','w'))"
+          echo "build-complete marker written"
+
+      - name: Summarize Gecko build (clobber evidence)
+        if: ${{ always() && steps.prebuilt.outputs.prebuilt_ok != 'true' }}
+        run: |
+          if [ -f gecko-build.log ]; then
+            echo "--- clobber/configure lines ---"
+            grep -a -i -m10 "clobber" gecko-build.log || echo "(no clobber lines)"
+            echo "--- last 5 lines ---"
+            tail -5 gecko-build.log
+          else
+            echo "no gecko-build.log (Build Gecko skipped: exact cache hit or prebuilt)"
+          fi
+          sccache --show-stats || true
+          df -h . | tail -1
 
       # B.2 — CHƯA ngừng lưu full objdir: chỉ ngừng sau khi (1) build app trên
       # runner sạch từ prebuilt thành công, và (2) đã đánh giá lợi ích giữ
       # objdir cho lần sửa patch tiếp theo so với chi phí quota cache.
+      - name: Export prebuilt engine artifact (before objdir save)
+        id: export_prebuilt
+        if: steps.prebuilt.outputs.prebuilt_ok != 'true' && (steps.gecko_build.outcome == 'success' || (steps.gecko_objdir.outputs.cache-hit == 'true' && steps.verify_exact.outputs.usable == 'true'))
+        continue-on-error: true
+        env:
+          MATRIX_VARIANT: ${{ matrix.variant }}
+          MATRIX_BUILD_ARGS: ${{ matrix.build_args }}
+        run: |
+          set -euo pipefail
+          echo expected > "$RUNNER_TEMP/export-expected"
+          chmod +x tools/release/export-engine.sh
+          # export-engine.sh only accepts space-separated args (run #74:
+          # --build-args= with empty value -> 'tham số lạ' exit 2).
+          # Mirror publish-engine.yml: pass --build-args only if non-empty.
+          EXPORT_ARGS="--variant $MATRIX_VARIANT --engine-id $ENGINE_ID"
+          if [ -n "$MATRIX_BUILD_ARGS" ]; then
+            EXPORT_ARGS="$EXPORT_ARGS --build-args $MATRIX_BUILD_ARGS"
+          fi
+          ./tools/release/export-engine.sh $EXPORT_ARGS
+          python3 - <<'PYEOF'
+          import hashlib, json, os, sys
+          m = json.load(open("dist/engine-export/manifest.json"))
+          if m["engine_id"] != os.environ["ENGINE_ID"]:
+              print("export manifest ENGINE_ID mismatch", file=sys.stderr)
+              sys.exit(1)
+          for k in ("engine_id", "gecko_commit", "variant", "artifacts",
+                    "completeness_checks"):
+              if k not in m:
+                  print(f"export manifest missing key {k}", file=sys.stderr)
+                  sys.exit(1)
+          if m["variant"] != os.environ["MATRIX_VARIANT"]:
+              print("export manifest variant mismatch", file=sys.stderr)
+              sys.exit(1)
+          for name in (f"gecko-prebuilt-{m['engine_id']}.tar.zst",
+                       f"gecko-debug-{m['engine_id']}.tar.zst",
+                       "manifest.json", "checksums.sha256"):
+              if not os.path.isfile(f"dist/engine-export/{name}"):
+                  print(f"export output missing {name}", file=sys.stderr)
+                  sys.exit(1)
+          entry = m["artifacts"][f"gecko-prebuilt-{m['engine_id']}.tar.zst"]
+          p = f"dist/engine-export/gecko-prebuilt-{m['engine_id']}.tar.zst"
+          h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+          if h != entry["sha256"] or os.path.getsize(p) != entry["size_bytes"]:
+              print("prebuilt tarball sha256/size mismatch", file=sys.stderr)
+              sys.exit(1)
+          print(f"prebuilt export verified: {p} {entry['size_bytes']} bytes sha256={h}")
+          PYEOF
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload prebuilt engine artifact
+        id: upload_export
+        if: steps.export_prebuilt.outputs.ok == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-export-${{ matrix.variant }}-${{ env.ENGINE_ID }}
+          path: dist/engine-export/
+          if-no-files-found: error
+
+      # Full save prep: drop ONLY changing diagnostic logs (never
+      # third_party/llama.cpp on the full path: an exact-hit seed must
+      # stay intact for publish/app-only). Embed + stamp the seed
+      # manifest complete only here, after Build Gecko succeeded;
+      # cp/stamp failure fails this step (no false success).
+      - name: Prepare objdir for cache save (stamp seed complete)
+        if: steps.gecko_objdir.outputs.cache-hit != 'true' && steps.prebuilt.outputs.prebuilt_ok != 'true' && steps.gecko_build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          find engine/firefox/obj-aarch64-apple-ios -name 'profile_log_*.json' -delete
+          cp "$RUNNER_TEMP/seed-manifest.json" engine/firefox/obj-aarch64-apple-ios/.reynard-seed-manifest.json
+          python3 "$RUNNER_TEMP/seed_tools.py" stamp \
+            --manifest engine/firefox/obj-aarch64-apple-ios/.reynard-seed-manifest.json \
+            --build-complete "$RUNNER_TEMP/build-complete.json" \
+            --input-hash "${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}"
+          rm -f engine/firefox/obj-aarch64-apple-ios/.reynard-partial.json
+          echo "seed manifest embedded and stamped complete in objdir"
+
       - name: Save Gecko objdir cache
         if: steps.gecko_objdir.outputs.cache-hit != 'true' && steps.prebuilt.outputs.prebuilt_ok != 'true'
         continue-on-error: true
@@ -548,6 +1317,13 @@ jobs:
         run: |
           find engine/firefox/obj-aarch64-apple-ios -name 'profile_log_*.json' -delete || true
           rm -rf engine/firefox/obj-aarch64-apple-ios/third_party/llama.cpp || true
+          rm -f engine/firefox/obj-aarch64-apple-ios/.reynard-seed-manifest.json
+          python3 "$RUNNER_TEMP/seed_tools.py" partial-marker \
+            --out engine/firefox/obj-aarch64-apple-ios/.reynard-partial.json \
+            --input-hash "${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}" \
+            --gecko-head "$(python3 -c "import json,os; print(json.load(open(os.environ['RUNNER_TEMP'] + '/seed-manifest.json'))['gecko_head'])")" \
+            --variant "${{ matrix.variant }}" \
+            --build-args="${{ matrix.build_args }}"             --pending-file "$RUNNER_TEMP/pending-delta.json"
 
       # Bank progress when Build Gecko is cut short (step timeout or job
       # cap): without this, a cancelled run saved NOTHING and the next retry
@@ -711,6 +1487,30 @@ jobs:
   # save o post-job — o day chi dung actions/cache/restore@v4).
   # Timeout job 30 phut: app-only chi archive + dong goi (muc tieu 5-8
   # phut); qua 30 phut la treo/xep hang chu khong phai build binh thuong.
+      - name: Verify prebuilt export artifact exists (final gate)
+        if: ${{ always() && steps.prebuilt.outputs.prebuilt_ok != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
+        run: |
+          if [ ! -f "$RUNNER_TEMP/export-expected" ]; then
+            echo "export not expected this run (no successful engine build); gate skipped"
+            exit 0
+          fi
+          name="engine-export-$MATRIX_VARIANT-$ENGINE_ID"
+          echo "checking artifact $name in run ${{ github.run_id }}"
+          # Pipe to jq with --arg: interpolating $name into a --jq
+          # program makes jq parse the hex ENGINE_ID as an expression
+          # (run #74 gate: 'function not defined: f49d9268.../0').
+          found=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts" | jq --arg name "$name" '[.artifacts[] | select(.name == $name and .expired == false)] | length')
+          if [ "$found" != "1" ]; then
+            echo "::error::prebuilt export artifact $name missing (export/upload failed); job must not be green"
+            echo "### Prebuilt export FAILED" >> "$GITHUB_STEP_SUMMARY"
+            echo "Artifact $name not found; publish/MuSe reuse cannot use this run." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "prebuilt export artifact verified via API: $name"
+
   build-app-only:
     needs: [resolve]
     if: ${{ needs.resolve.outputs.should_build == 'true' && inputs.build_mode == 'app-only' }}
