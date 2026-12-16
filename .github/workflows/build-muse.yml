@@ -35,6 +35,14 @@ on:
         required: false
         default: ''
         type: string
+      seed_mode:
+        description: "Seed reuse: cold-only (default, safe: no objdir restore, cold build seeds fresh objdir) or auto (guarded incremental restore; enable only after v3 tests pass)"
+        required: false
+        default: cold-only
+        type: choice
+        options:
+          - cold-only
+          - auto
   # keep-warm — scheduled cache-hit build twice a week (Sun & Wed 03:00 UTC) so the Gecko objdir/sccache caches stay warm; free on public repos.
   schedule:
     - cron: '0 3 * * 0,3'
@@ -57,6 +65,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   build:
@@ -73,3 +82,4 @@ jobs:
       strip_gecko_symbols: ${{ inputs.strip_gecko_symbols || false }}
       strip_gecko_allowlist: ${{ inputs.strip_gecko_allowlist || 'XUL' }}
       engine_source_repo: ${{ inputs.engine_source_repo || '' }}
+      seed_mode: ${{ inputs.seed_mode || (github.event_name == 'schedule' && 'auto' || 'cold-only') }}
