@@ -1,0 +1,46 @@
+{
+  "name": "Reynard Browser",
+  "identifier": "com.minh-ton.Reynard",
+  "website": "https://github.com/minh-ton/reynard-browser",
+  "subtitle": "Official AltStore Source for Reynard Browser",
+  "description": "A Gecko-based web browser for iOS 13+.",
+  "tintColor": "#FB3728",
+  "iconURL": "https://github.com/user-attachments/assets/1c42dda2-b778-4342-9f94-8f852c3ad652",
+  "apps": [
+    {
+      "name": "Reynard Browser",
+      "bundleIdentifier": "com.minh-ton.Reynard",
+      "developerName": "Minh Ton",
+      "subtitle": "A Gecko-based web browser for iOS 13+.",
+      "localizedDescription": "Reynard is a Gecko-based web browser for iOS 13+.\n\nUnlike other browsers on iOS that are forced to use Apple's WebKit engine (including Safari and all third-party browsers), Reynard uses Gecko. This is the same engine that powers the Firefox browser on desktop and Android devices.\n\nBesides providing an alternative, up-to-date browser engine, Reynard supports Firefox add-ons, including more capable ad-blocking extensions, along with privacy features such as Enhanced Tracking Protection and DNS over HTTPS.\n\nSource code is available on GitHub at https://github.com/minh-ton/reynard-browser.",
+      "iconURL": "https://github.com/user-attachments/assets/1c42dda2-b778-4342-9f94-8f852c3ad652",
+      "tintColor": "#FB3728",
+      "category": "other",
+      "screenshotURLs": [
+        "https://github.com/user-attachments/assets/62568ad7-c84c-4623-a560-f679c2a47755",
+        "https://github.com/user-attachments/assets/4c43cda8-5451-4876-9556-2529a36e0e62",
+        "https://github.com/user-attachments/assets/d213427d-c207-4129-82b4-a19b091072e0",
+        "https://github.com/user-attachments/assets/f0e7b590-63be-44cf-87c2-c790c59bd915",
+        "https://github.com/user-attachments/assets/6015bbc0-727c-4fca-9756-3ec3d256f162"
+      ],
+      "appPermissions": {
+        "entitlements": [
+          "com.apple.developer.kernel.increased-memory-limit",
+          "get-task-allow"
+        ],
+        "privacy": {
+          "NSCameraUsageDescription": "Camera access lets websites in this browser scan QR codes, capture photos, and start video calls.",
+          "NSMicrophoneUsageDescription": "Microphone access lets websites in this browser capture your voice for calls and audio recordings.",
+          "NSPhotoLibraryAddUsageDescription": "Photo library access lets this browser save images and other media you download from websites to Photos.",
+          "NSPhotoLibraryUsageDescription": "Photo library access lets this browser upload photos and videos from your library and save images and other media you download from websites to Photos.",
+          "NSLocationWhenInUseUsageDescription": "Location access lets websites in this browser provide location-based content such as maps, directions, and nearby places.",
+          "NSBluetoothAlwaysUsageDescription": "Bluetooth access lets websites in this browser connect to nearby Bluetooth devices."
+        }
+      },
+      "versions": [],
+      "trollstore": [],
+      "jailbroken": []
+    }
+  ],
+  "news": []
+}
