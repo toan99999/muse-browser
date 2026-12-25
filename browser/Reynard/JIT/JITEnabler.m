@@ -9,6 +9,7 @@
 #import "JITErrors.h"
 #import "JITSupport.h"
 #import "JITUtils.h"
+#import "LockdownTunnel.h"
 #import "Utils.h"
 #include <sys/stat.h>
 #include <errno.h>
@@ -21,6 +22,7 @@
 @property(nonatomic, copy) NSString *jitHelper;
 
 - (DeviceProvider *)getProvider:(NSError **)error;
+- (void)discardProvider:(DeviceProvider *)provider;
 - (void)resolveJITHelper;
 
 @end
@@ -93,7 +95,7 @@
         if (result != 0 && result != EACCES && result != ENOENT && result != ENOEXEC && result != 126 && result != 127) {
             // keep existing behavior for non-permission failures
         } else if (result == EACCES || result == ENOENT || result == ENOEXEC || result == 126 || result == 127) {
-            NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:helperName];
+            NSString *tempPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%d", helperName, pid]];
             NSError *copyError = nil;
             [fileManager removeItemAtPath:tempPath error:nil];
             if ([fileManager copyItemAtPath:jitHelper toPath:tempPath error:&copyError]) {
@@ -101,6 +103,7 @@
                 if ([fileManager isExecutableFileAtPath:tempPath]) {
                     logger([NSString stringWithFormat:@"Retrying %@ from temp path %@", helperName, tempPath]);
                     result = spawnRoot(tempPath, @[[NSString stringWithFormat:@"%d", pid]]);
+                    [fileManager removeItemAtPath:tempPath error:nil];
                 }
             } else {
                 logger([NSString stringWithFormat:@"Failed to copy %@ to temp path: %@", helperName, copyError.localizedDescription ?: @"unknown"]);
@@ -130,7 +133,12 @@
         DebugSession session = {0};
         IdeviceFfiError *ffiError = NULL;
         
-        if (!connectDebugSession(provider, &session, @"10.7.0.1", error)) return NO;
+        if (!connectDebugSession(provider, &session, NULL)) {
+            [self discardProvider:provider];
+            
+            provider = [self getProvider:error];
+            if (!provider || !connectDebugSession(provider, &session, error)) return NO;
+        }
         
         ProcessControlHandle *processControl = NULL;
         ffiError = process_control_new(session.remoteServer, &processControl);
@@ -163,8 +171,6 @@
         logger([NSString stringWithFormat:@"Attach response for pid %d: %@", pid, attachResponse.length > 0 ? @"<stop packet>" : @"<no response>"]);
         
         if (hasTXMSupport) {
-            registerJITEndpointForPID(pid, @"10.7.0.1", 49152);
-            
             DebugSession *persistentSession = malloc(sizeof(*persistentSession));
             if (!persistentSession) {
                 freeDebugSession(&session);
@@ -173,10 +179,6 @@
             }
             
             *persistentSession = session;
-            session.adapter = NULL;
-            session.handshake = NULL;
-            session.remoteServer = NULL;
-            session.debugProxy = NULL;
             
             // TXM iOS 26+ workaround
             dispatch_async(debugServiceQueue(), ^{
@@ -196,8 +198,11 @@
     return NO;
 }
 
+- (void)prewarm {
+    [self getProvider:NULL];
+}
+
 - (void)detachAllJITSessions {
-    resetJITEndpointMonitor();
     dispatch_sync(debugSessionStateQueue(), ^{
         NSMutableSet<NSNumber *> *active = activeDebugSessionPIDs();
         NSMutableSet<NSNumber *> *detachRequested = detachRequestedDebugSessionPIDs();
@@ -211,7 +216,9 @@
     
     dispatch_sync(self.providerQueue, ^{
         if (!self.sharedProvider) {
-            self.sharedProvider = createDeviceProvider(pairingFilePath(), @"10.7.0.1", &providerError);
+            self.sharedProvider = self.usesLockdownTunnel
+            ? createLockdownDeviceProvider(pairingFilePath(), &providerError)
+            : createDeviceProvider(pairingFilePath(), @"10.7.0.1", &providerError);
             self.didEnsureDDIMounted = NO;
         }
         
@@ -230,8 +237,13 @@
     return provider;
 }
 
+- (void)discardProvider:(DeviceProvider *)provider {
+    dispatch_sync(self.providerQueue, ^{
+        if (self.sharedProvider == provider) self.sharedProvider = NULL;
+    });
+}
+
 - (void)dealloc {
-    resetJITEndpointMonitor();
     if (_sharedProvider) {
         freeDeviceProvider(_sharedProvider);
         _sharedProvider = NULL;
