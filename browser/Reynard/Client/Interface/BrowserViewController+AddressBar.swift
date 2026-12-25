@@ -37,18 +37,24 @@ extension BrowserViewController: AddressBarDelegate, AddressBarGestureDelegate {
         )
         
         addonCoordinator.prepareMenuIcons()
+        updateAddressBarMenu()
+        refreshAddressBarAudioButton()
+    }
+    
+    func updateAddressBarMenu() {
+        let selectedTab = tabManager.selectedTab
+        let url = selectedTab?.url.flatMap(URL.init(string:))
         let usesDesktopWebsite = selectedTab.flatMap { tab in
             tab.url.flatMap { url in
                 sessionManager.isDesktopMode(for: url, tabID: tab.id)
             }
         }
         browserChrome.addressBar.updateMenu(
-            url: selectedURL,
+            url: selectedTab?.url,
+            bookmarkState: bookmarkStateController.state(for: url),
             usesDesktopWebsite: usesDesktopWebsite,
             readerMode: selectedTab?.state.readerMode ?? ReaderModeState()
         )
-        
-        refreshAddressBarAudioButton()
     }
     
     func refreshAddressBarAudioButton() {
@@ -72,10 +78,9 @@ extension BrowserViewController: AddressBarDelegate, AddressBarGestureDelegate {
         let selectedTab = tabManager.selectedTab
         return AddressBarMenu.AudioState(
             playingTabs: playingTabs.map { tab in
-                let title = tab.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                return AddressBarMenu.AudioTabItem(
+                AddressBarMenu.AudioTabItem(
                     id: tab.id,
-                    title: title.isEmpty ? tab.url ?? NSLocalizedString("Untitled", comment: "") : title,
+                    title: URLUtils.titleDisplayString(for: tab.title, url: tab.url),
                     favicon: tab.favicon,
                     isMuted: tab.isMuted
                 )
@@ -212,6 +217,10 @@ extension BrowserViewController: AddressBarDelegate, AddressBarGestureDelegate {
         return searchOverlayCoordinator.isFocused
     }
     
+    var isToolbarMinimized: Bool {
+        return toolbarController.isToolbarMinimized
+    }
+    
     var isTabOverviewPresented: Bool {
         return tabOverview.isPresented
     }
@@ -220,8 +229,8 @@ extension BrowserViewController: AddressBarDelegate, AddressBarGestureDelegate {
         return tabOverview.isTransitionRunning
     }
     
-    func pageBackgroundColor(for tab: Tab) -> UIColor {
-        return sessionManager.pageBackgroundColor(for: tab.session)
+    var isTabOverviewDismissing: Bool {
+        return tabOverview.presentationState == .dismissing
     }
     
     func selectTabFromGesture(at index: Int, mode: TabMode) {
@@ -233,39 +242,64 @@ extension BrowserViewController: AddressBarDelegate, AddressBarGestureDelegate {
     }
     
     func createTabForSwipe() -> Tab {
-        captureThumbnail(for: tabManager.selectedTab)
         let tab = tabManager.createTab(selecting: false)
         
         if Prefs.NewTabSettings.newTabDisplayOption == .customURL {
             applyNewTabDisplayOption(to: tab)
         } else {
-            captureThumbnail(for: tab)
+            tabManager.thumbnails.captureThumbnail(of: tab)
         }
         
+        tabOverview.reloadTabs()
         return tab
     }
     
-    func setPendingTabExpansion(to tab: Tab?) {
-        tabBar.setPendingExpansion(to: tab)
+    func removeTabForSwipe(_ tab: Tab) {
+        tabManager.removeTab(tab, behavior: .none)
     }
     
-    func presentTabOverviewFromGesture(animated: Bool) {
-        // Phase 1A: swiping up on the address bar no longer opens
-        // TabOverview in single-purpose mode. TabOverview is a rescue tool,
-        // reached from the Library menu ("Open Sessions"). The gesture
-        // recognizer itself stays so it does not swallow other gestures.
-        guard !AppProfile.isSinglePurpose else { return }
-        setTabOverviewVisible(true, animated: animated)
+    func setSwipeInsertionProgress(_ progress: CGFloat, for tab: Tab) {
+        tabOverview.setInteractiveInsertionProgress(progress, forTabWithID: tab.id)
+    }
+    
+    func beginTabOverviewSwipe(isHorizontal: Bool) {
+        toolbarController.lock(for: .tabOverview)
+        prepareChromeForTabOverview()
+        tabOverview.beginSwipePresentation(isHorizontal: isHorizontal)
+    }
+    
+    func updateTabOverviewSwipe(
+        selectionProgress: CGFloat,
+        selectsLaterTab: Bool,
+        tabOverviewProgress: CGFloat,
+        barOffset: CGPoint,
+        isHorizontal: Bool,
+        axisChanged: Bool
+    ) {
+        tabOverview.updateSwipePresentation(
+            selectionProgress: selectionProgress,
+            selectsLaterTab: selectsLaterTab,
+            tabOverviewProgress: tabOverviewProgress,
+            barOffset: barOffset,
+            isHorizontal: isHorizontal,
+            axisChanged: axisChanged
+        )
+    }
+    
+    func endTabOverviewSwipe(opensTabOverview: Bool) {
+        tabOverview.endSwipePresentation(opensTabOverview: opensTabOverview)
     }
     
     func addressBarTransitionWillBegin(prepareForGesture: Bool) {
+        if let tab = tabManager.selectedTab {
+            tabManager.thumbnails.captureBeforeHiding(tab)
+        }
         toolbarController.lock(for: .addressBarTransition)
         guard prepareForGesture else {
             return
         }
         
         browserChrome.dismissActionBar(animated: false)
-        captureThumbnail(for: tabManager.selectedTab)
     }
     
     func addressBarTransitionDidEnd() {
