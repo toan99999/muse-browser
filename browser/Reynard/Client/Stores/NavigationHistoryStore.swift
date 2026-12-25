@@ -15,11 +15,13 @@ final class NavigationHistoryStore {
     private let keptEntriesPerSide = 5
     private let encodingQueue = DispatchQueue(label: "com.minh-ton.Reynard.NavigationHistoryStore.EncodingQueue", qos: .utility)
     private var thumbnails: [UUID: [GeckoSessionHistoryIdentifier: Data]] = [:]
+    private var entriesRequiringToolbar: [UUID: Set<GeckoSessionHistoryIdentifier>] = [:]
     
     // MARK: - Thumbnails
     
     func thumbnail(for entry: GeckoSessionHistoryIdentifier?, in tabID: UUID) -> UIImage? {
-        return entry.flatMap { thumbnails[tabID]?[$0] }.flatMap(UIImage.init(data:))
+        let scale = UIScreen.main.scale * TabThumbnailController.thumbnailScale
+        return entry.flatMap { thumbnails[tabID]?[$0] }.flatMap { UIImage(data: $0, scale: scale) }
     }
     
     func updateThumbnail(
@@ -52,9 +54,25 @@ final class NavigationHistoryStore {
     
     func invalidateThumbnails() {
         thumbnails.removeAll()
+        entriesRequiringToolbar.removeAll()
     }
     
     func removeThumbnails(for tabID: UUID) {
         thumbnails.removeValue(forKey: tabID)
+        entriesRequiringToolbar.removeValue(forKey: tabID)
+    }
+    
+    // MARK: - Toolbar Requirements
+    
+    func setRequiresToolbar(_ requiresToolbar: Bool, for entry: GeckoSessionHistoryIdentifier, in tabID: UUID) {
+        if requiresToolbar {
+            entriesRequiringToolbar[tabID, default: []].insert(entry)
+        } else {
+            entriesRequiringToolbar[tabID]?.remove(entry)
+        }
+    }
+    
+    func requiresToolbar(for entry: GeckoSessionHistoryIdentifier?, in tabID: UUID) -> Bool {
+        return entry.map { entriesRequiringToolbar[tabID]?.contains($0) == true } ?? false
     }
 }
