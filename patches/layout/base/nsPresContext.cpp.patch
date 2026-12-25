@@ -1,5 +1,5 @@
 diff --git a/layout/base/nsPresContext.cpp b/layout/base/nsPresContext.cpp
-index bdf80b6c47ff..ad003c635470 100644
+index 14fd8e04d54d..2a18a1fef0f8 100644
 --- a/layout/base/nsPresContext.cpp
 +++ b/layout/base/nsPresContext.cpp
 @@ -7,7 +7,7 @@
@@ -11,15 +11,17 @@ index bdf80b6c47ff..ad003c635470 100644
  #  include "mozilla/AsyncEventDispatcher.h"
  #endif
  #include "COLRFonts.h"
-@@ -245,6 +245,7 @@ nsPresContext::nsPresContext(dom::Document* aDocument, nsPresContextType aType)
+@@ -245,7 +245,9 @@ nsPresContext::nsPresContext(dom::Document* aDocument, nsPresContextType aType)
        mLastFontInflationScreenSize(gfxSize(-1.0, -1.0)),
        mCurAppUnitsPerDevPixel(0),
        mDynamicToolbarMaxHeight(0),
 +      mDynamicToolbarMinHeight(0),
        mDynamicToolbarHeight(0),
++      mFixedPosDynamicToolbarHeight(0),
        mPageSize(-1, -1),
        mPageScale(0.0),
-@@ -716,12 +717,13 @@ void nsPresContext::Init(nsDeviceContext* aDeviceContext) {
+       mPPScale(1.0f),
+@@ -716,13 +718,15 @@ void nsPresContext::Init(nsDeviceContext* aDeviceContext) {
  
    mEventManager->SetPresContext(this);
  
@@ -32,9 +34,11 @@ index bdf80b6c47ff..ad003c635470 100644
          mDynamicToolbarMaxHeight = browserChild->GetDynamicToolbarMaxHeight();
 +        mDynamicToolbarMinHeight = browserChild->GetDynamicToolbarMinHeight();
          mDynamicToolbarHeight = mDynamicToolbarMaxHeight;
++        mFixedPosDynamicToolbarHeight = mDynamicToolbarMaxHeight;
        }
      }
-@@ -2755,7 +2757,7 @@ void nsPresContext::NotifyContentfulPaint() {
+   }
+@@ -2779,7 +2783,7 @@ void nsPresContext::NotifyContentfulPaint() {
    }
  
    if (!mHadNonTickContentfulPaint) {
@@ -43,7 +47,7 @@ index bdf80b6c47ff..ad003c635470 100644
      (new AsyncEventDispatcher(mDocument, u"MozFirstContentfulPaint"_ns,
                                CanBubble::eYes, ChromeOnlyDispatch::eYes))
          ->PostDOMEvent();
-@@ -2925,18 +2927,27 @@ void nsPresContext::SetInitialVisibleArea(const nsRect& aRect) {
+@@ -2949,18 +2953,28 @@ void nsPresContext::SetInitialVisibleArea(const nsRect& aRect) {
    SetVisibleArea(aRect);
  }
  
@@ -61,6 +65,7 @@ index bdf80b6c47ff..ad003c635470 100644
    mDynamicToolbarMaxHeight = aHeight;
 +  mDynamicToolbarMinHeight = aMinHeight;
    mDynamicToolbarHeight = aHeight;
++  mFixedPosDynamicToolbarHeight = aHeight;
  
    AdjustSizeForViewportUnits();
  
@@ -73,9 +78,46 @@ index bdf80b6c47ff..ad003c635470 100644
      // Changing the max height of the dynamic toolbar changes the ICB size, we
      // need to kick a reflow with the current window dimensions since the max
      // height change doesn't change the window dimensions but
-@@ -2991,15 +3002,14 @@ void nsPresContext::UpdateDynamicToolbarOffset(ScreenIntCoord aOffset) {
+@@ -2992,7 +3006,8 @@ void nsPresContext::AdjustSizeForViewportUnits() {
+   mSizeForViewportUnits.height = mVisibleArea.height + toolbarMaxHeight;
+ }
+ 
+-void nsPresContext::UpdateDynamicToolbarOffset(ScreenIntCoord aOffset) {
++void nsPresContext::UpdateDynamicToolbarOffset(ScreenIntCoord aOffset,
++                                               bool aIsAnimating) {
+   MOZ_ASSERT(IsRootContentDocumentCrossProcess());
+   if (!mPresShell) {
      return;
+@@ -3003,41 +3018,42 @@ void nsPresContext::UpdateDynamicToolbarOffset(ScreenIntCoord aOffset) {
    }
+ 
+   MOZ_ASSERT(-mDynamicToolbarMaxHeight <= aOffset && aOffset <= 0);
+-  if (mDynamicToolbarHeight == mDynamicToolbarMaxHeight + aOffset) {
+-    return;
+-  }
++  if (mDynamicToolbarHeight != mDynamicToolbarMaxHeight + aOffset) {
++    if (IsKeyboardVisibleOnOverlaysContent()) {
++      // On overlays-content mode, the toolbar offset change should NOT affect
++      // the visual viewport while the software keyboard is being shown since
++      // the toolbar will be positioned somewhere in the middle of the visual
++      // viewport.
++      return;
++    }
+ 
+-  if (IsKeyboardVisibleOnOverlaysContent()) {
+-    // On overlays-content mode, the toolbar offset change should NOT affect
+-    // the visual viewport while the software keyboard is being shown since
+-    // the toolbar will be positioned somewhere in the middle of the visual
+-    // viewport.
+-    return;
+-  }
++    // Dispatch a regular resize event when the toolbar becomes fully collapsed
++    // or starts to reappear.
++    if (mDynamicToolbarHeight <= mDynamicToolbarMinHeight ||
++        mDynamicToolbarMaxHeight + aOffset <= mDynamicToolbarMinHeight) {
++      mPresShell->ScheduleResizeEventIfNeeded(
++          PresShell::ResizeEventKind::Regular);
++    }
  
 -  // Forcibly flush position:fixed elements and position:sticky elements stuck
 -  // to the root scroll container in the case where the dynamic toolbar is
@@ -86,18 +128,39 @@ index bdf80b6c47ff..ad003c635470 100644
 -  // position on the main-thread.
 -  if (mDynamicToolbarHeight == 0 || aOffset == -mDynamicToolbarMaxHeight) {
 -    mPresShell->MarkFixedFramesForReflow();
-+  // Resize fixed elements as the toolbar moves, including when it remains
-+  // partially visible in its minimized state.
-+  mPresShell->MarkFixedFramesForReflow();
-+
-+  // Update sticky positions and dispatch a regular resize event when the
-+  // toolbar becomes fully collapsed or starts to reappear.
-+  if (mDynamicToolbarHeight <= mDynamicToolbarMinHeight ||
-+      mDynamicToolbarMaxHeight + aOffset <= mDynamicToolbarMinHeight) {
-     mPresShell->MarkStickyFramesForReflow();
-     mPresShell->ScheduleResizeEventIfNeeded(
-         PresShell::ResizeEventKind::Regular);
-@@ -3045,7 +3055,7 @@ DynamicToolbarState nsPresContext::GetDynamicToolbarState() const {
+-    mPresShell->MarkStickyFramesForReflow();
+-    mPresShell->ScheduleResizeEventIfNeeded(
+-        PresShell::ResizeEventKind::Regular);
+-  }
++    mDynamicToolbarHeight = mDynamicToolbarMaxHeight + aOffset;
+ 
+-  mDynamicToolbarHeight = mDynamicToolbarMaxHeight + aOffset;
++    if (RefPtr<MobileViewportManager> mvm =
++            mPresShell->GetMobileViewportManager()) {
++      mvm->UpdateVisualViewportSizeByDynamicToolbar(-aOffset);
++    }
+ 
+-  if (RefPtr<MobileViewportManager> mvm =
+-          mPresShell->GetMobileViewportManager()) {
+-    mvm->UpdateVisualViewportSizeByDynamicToolbar(-aOffset);
++    mPresShell->StyleSet()->InvalidateForViewportUnits(
++        ServoStyleSet::OnlyDynamic::Yes);
+   }
+ 
+-  mPresShell->StyleSet()->InvalidateForViewportUnits(
+-      ServoStyleSet::OnlyDynamic::Yes);
++  // Resize fixed and sticky elements once the toolbar settles, including when
++  // it remains partially visible in its minimized state. While it animates,
++  // the compositor moves them with the toolbar.
++  if (!aIsAnimating && mFixedPosDynamicToolbarHeight != mDynamicToolbarHeight) {
++    mFixedPosDynamicToolbarHeight = mDynamicToolbarHeight;
++    mPresShell->MarkFixedFramesForReflow();
++    mPresShell->MarkStickyFramesForReflow();
++  }
+ }
+ 
+ void nsPresContext::UpdateKeyboardHeight(ScreenIntCoord aHeight) {
+@@ -3069,7 +3085,7 @@ DynamicToolbarState nsPresContext::GetDynamicToolbarState() const {
    if (mDynamicToolbarMaxHeight == mDynamicToolbarHeight) {
      return DynamicToolbarState::Expanded;
    }
@@ -106,7 +169,7 @@ index bdf80b6c47ff..ad003c635470 100644
      return DynamicToolbarState::Collapsed;
    }
    return DynamicToolbarState::InTransition;
-@@ -3065,7 +3075,7 @@ nscoord nsPresContext::GetDynamicToolbarMaxHeightInAppUnits() const {
+@@ -3089,7 +3105,7 @@ nscoord nsPresContext::GetDynamicToolbarMaxHeightInAppUnits() const {
      return 0;
    }
    return CSSPixel::ToAppUnits(
@@ -115,7 +178,7 @@ index bdf80b6c47ff..ad003c635470 100644
        // For viewport units the dynamic toolbar height needs to be the height
        // as if this document is scaled by 1.0 whatever the current zoom scale
        // is.
-@@ -3077,24 +3087,24 @@ nscoord nsPresContext::GetBimodalDynamicToolbarHeightInAppUnits() const {
+@@ -3101,24 +3117,24 @@ nscoord nsPresContext::GetBimodalDynamicToolbarHeightInAppUnits() const {
      return 0;
    }
    return GetDynamicToolbarState() == DynamicToolbarState::Collapsed
@@ -134,7 +197,7 @@ index bdf80b6c47ff..ad003c635470 100644
 -  }
 -  if (mDynamicToolbarMaxHeight == 0) {
 +  const ScreenIntCoord hiddenHeight =
-+      mDynamicToolbarMaxHeight - mDynamicToolbarHeight;
++      mDynamicToolbarMaxHeight - mFixedPosDynamicToolbarHeight;
 +  if (hiddenHeight == 0) {
      return 0;
    }
