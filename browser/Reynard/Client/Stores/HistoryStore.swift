@@ -24,6 +24,8 @@ final class HistoryStore {
     
     private enum Constants {
         static let databaseName = "History"
+        static let frequentSitesMinimumVisitCount = 3
+        static let frequentSitesComputationInterval: TimeInterval = 300
     }
     
     private struct StorageURLs {
@@ -31,11 +33,23 @@ final class HistoryStore {
         let databaseURL: URL
     }
     
+    private struct CompleteMatches {
+        let query: String
+        let siteIDs: [Int64]
+        let dataVersion: Int64
+    }
+    
     private let fileManager: FileManager
     private let storage: StorageURLs
     private let stateQueue = DispatchQueue(label: "com.minh-ton.Reynard.HistoryStore.Queue", qos: .userInitiated)
+    private let searchQueue = DispatchQueue(label: "com.minh-ton.Reynard.HistoryStore.SearchQueue", qos: .userInitiated)
     private var database: OpaquePointer?
+    private var searchDatabase: OpaquePointer?
     private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+    private var completeMatches: CompleteMatches?
+    private var cachedFrequentSites: [HistorySiteSnapshot] = []
+    private var frequentSitesLimit = 0
+    private var frequentSitesComputedAt: Date?
     
     // MARK: - Lifecycle
     
@@ -54,15 +68,25 @@ final class HistoryStore {
             databaseURL: directoryURL.appendingPathComponent(Constants.databaseName, isDirectory: false)
         )
         
-        stateQueue.sync {
-            prepareStorageLocked()
-            openDatabaseLocked()
-            configureDatabaseLocked()
-            createSchemaLocked()
+        stateQueue.async {
+            self.prepareStorageLocked()
+            self.openDatabaseLocked()
+            self.configureDatabaseLocked()
+            self.createSchemaLocked()
+        }
+        
+        searchQueue.async {
+            self.stateQueue.sync {}
+            self.openSearchDatabase()
         }
     }
     
     deinit {
+        searchQueue.sync {
+            sqlite3_close(searchDatabase)
+            searchDatabase = nil
+        }
+        
         stateQueue.sync {
             guard let database else {
                 return
@@ -116,24 +140,18 @@ final class HistoryStore {
         }
     }
     
-    func frequentSites(limit: Int, minVisitCount: Int) -> HistoryStoreSnapshot {
-        stateQueue.sync {
-            HistoryStoreSnapshot(items: fetchFrequentSitesLocked(limit: limit, minVisitCount: minVisitCount))
-        }
-    }
-    
     func search(matching query: String, limit: Int) -> HistoryStoreSnapshot {
-        stateQueue.sync {
+        searchQueue.sync {
             HistoryStoreSnapshot(items: searchSitesLocked(matching: query, limit: limit))
         }
     }
     
     func interruptReader() {
-        guard let database else {
+        guard let searchDatabase else {
             return
         }
         
-        sqlite3_interrupt(database)
+        sqlite3_interrupt(searchDatabase)
     }
     
     func recordVisit(url: URL, title: String, isRedirectSource: Bool = false, visitedAt: Date = Date()) {
@@ -205,12 +223,62 @@ final class HistoryStore {
                 self.postDidChange()
             }
         }
+        
+        cachedFrequentSites.removeAll { $0.id == siteID }
+        NotificationCenter.default.post(name: .frequentSitesDidChange, object: self)
     }
     
     func clearVisits(since startDate: Date?) {
         stateQueue.async {
             if self.clearHistoryLocked(since: startDate) {
                 self.postDidChange()
+            }
+        }
+        
+        clearFrequentSites()
+        NotificationCenter.default.post(name: .frequentSitesDidChange, object: self)
+    }
+    
+    // MARK: - Frequent Sites
+    
+    func frequentSites(limit: Int) -> [HistorySiteSnapshot] {
+        if limit != frequentSitesLimit {
+            frequentSitesLimit = limit
+            recomputeFrequentSites()
+        }
+        
+        return cachedFrequentSites
+    }
+    
+    func recomputeFrequentSitesIfNecessary() {
+        let isRecentlyComputed = frequentSitesComputedAt.map {
+            Date().timeIntervalSince($0) < Constants.frequentSitesComputationInterval
+        } ?? false
+        guard !isRecentlyComputed else {
+            return
+        }
+        
+        recomputeFrequentSites()
+    }
+    
+    func clearFrequentSites() {
+        cachedFrequentSites = []
+        frequentSitesComputedAt = nil
+    }
+    
+    func recomputeFrequentSites() {
+        let limit = frequentSitesLimit
+        stateQueue.async {
+            let sites = self.fetchFrequentSitesLocked(limit: limit, minVisitCount: Constants.frequentSitesMinimumVisitCount)
+            DispatchQueue.main.async {
+                guard limit == self.frequentSitesLimit else {
+                    return
+                }
+                
+                self.cachedFrequentSites = sites
+                self.frequentSitesComputedAt = Date()
+                FaviconStore.shared.preloadFavicons(for: sites.map(\.url))
+                NotificationCenter.default.post(name: .frequentSitesDidChange, object: self)
             }
         }
     }
@@ -226,17 +294,25 @@ final class HistoryStore {
             return
         }
         
+        database = openDatabase(flags: SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX)
+    }
+    
+    private func openSearchDatabase() {
+        searchDatabase = openDatabase(flags: SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX)
+        sqlite3_busy_timeout(searchDatabase, 2_500)
+    }
+    
+    private func openDatabase(flags: Int32) -> OpaquePointer? {
         var database: OpaquePointer?
-        let flags = SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(storage.databaseURL.path, &database, flags, nil) == SQLITE_OK else {
             if let database {
                 sqlite3_close(database)
             }
             assertionFailure("Failed to open History database")
-            return
+            return nil
         }
         
-        self.database = database
+        return database
     }
     
     private func configureDatabaseLocked() {
@@ -583,7 +659,7 @@ final class HistoryStore {
     private func heuristicMatchesLocked(matching query: String, limit: Int) -> [HistorySiteSnapshot] {
         if isHostOnlyQuery(query) {
             let upperBound = query + "\u{FFFF}"
-            guard let statement = prepareStatementLocked(
+            guard let statement = prepareStatement(
                 """
                 SELECT id, title, url, updated_at
                 FROM history
@@ -595,7 +671,8 @@ final class HistoryStore {
                     )
                 ORDER BY frecency DESC, id DESC
                 LIMIT ?;
-                """
+                """,
+                in: searchDatabase
             ) else {
                 return []
             }
@@ -622,7 +699,7 @@ final class HistoryStore {
         let host = urlComponents.hostAndPort
         let strippedPrefix = host + urlComponents.suffix
         let upperBound = strippedPrefix + "\u{FFFF}"
-        guard let statement = prepareStatementLocked(
+        guard let statement = prepareStatement(
             """
             SELECT id, title, url, updated_at
             FROM history
@@ -636,7 +713,8 @@ final class HistoryStore {
                 )
             ORDER BY frecency DESC, id DESC
             LIMIT ?;
-            """
+            """,
+            in: searchDatabase
         ) else {
             return []
         }
@@ -663,12 +741,22 @@ final class HistoryStore {
             return []
         }
         
-        let conditions = Array(repeating: "(title LIKE ? COLLATE NOCASE OR stripped_url LIKE ? COLLATE NOCASE OR host LIKE ? COLLATE NOCASE)", count: tokens.count)
+        let dataVersion = searchDataVersion()
+        var candidateCondition = ""
+        if let completeMatches,
+           completeMatches.dataVersion == dataVersion,
+           query.utf8.starts(with: completeMatches.query.utf8) {
+            let siteIDs = completeMatches.siteIDs.map(String.init).joined(separator: ", ")
+            candidateCondition = "AND id IN (\(siteIDs))"
+        }
+        
+        let conditions = Array(repeating: "(title LIKE ? COLLATE NOCASE ESCAPE '\\' OR stripped_url LIKE ? COLLATE NOCASE ESCAPE '\\' OR host LIKE ? COLLATE NOCASE ESCAPE '\\')", count: tokens.count)
             .joined(separator: " AND ")
         let sql = """
         SELECT id, title, url, updated_at
         FROM history
         WHERE frecency > 0
+            \(candidateCondition)
             AND EXISTS (
                 SELECT 1
                 FROM visits
@@ -680,7 +768,7 @@ final class HistoryStore {
         LIMIT ?;
         """
         
-        guard let statement = prepareStatementLocked(sql) else {
+        guard let statement = prepareStatement(sql, in: searchDatabase) else {
             return []
         }
         
@@ -698,7 +786,28 @@ final class HistoryStore {
         }
         
         sqlite3_bind_int64(statement, bindIndex, Int64(limit))
-        return readSnapshotsLocked(from: statement)
+        let items = readSnapshotsLocked(from: statement)
+        let isComplete = items.count < limit && sqlite3_errcode(searchDatabase) == SQLITE_DONE
+        if isComplete, let dataVersion {
+            completeMatches = CompleteMatches(query: query, siteIDs: items.map(\.id), dataVersion: dataVersion)
+        }
+        return items
+    }
+    
+    private func searchDataVersion() -> Int64? {
+        guard let statement = prepareStatement("PRAGMA data_version;", in: searchDatabase) else {
+            return nil
+        }
+        
+        defer {
+            sqlite3_finalize(statement)
+        }
+        
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            return nil
+        }
+        
+        return sqlite3_column_int64(statement, 0)
     }
     
     // MARK: - Snapshot Decoding
@@ -1006,6 +1115,10 @@ final class HistoryStore {
     }
     
     private func prepareStatementLocked(_ sql: String) -> OpaquePointer? {
+        return prepareStatement(sql, in: database)
+    }
+    
+    private func prepareStatement(_ sql: String, in database: OpaquePointer?) -> OpaquePointer? {
         guard let database else {
             return nil
         }

@@ -52,10 +52,14 @@ struct FavoritesItemActions {
     
     static func configuration(
         for folder: BookmarkFolderSnapshot,
+        editFolder: @escaping () -> Void,
         deleteFolder: @escaping () -> Void
     ) -> UIContextMenuConfiguration {
         return UIContextMenuConfiguration(identifier: folder.guid as NSString, previewProvider: nil) { _ in
             UIMenu(title: "", children: [
+                UIAction(title: NSLocalizedString("Edit Folder", comment: ""), image: UIImage(named: "reynard.pencil")) { _ in
+                    editFolder()
+                },
                 UIAction(
                     title: NSLocalizedString("Delete Folder", comment: ""),
                     image: UIImage(named: "reynard.trash"),
@@ -65,81 +69,5 @@ struct FavoritesItemActions {
                 },
             ])
         }
-    }
-}
-
-extension FavoritesSectionViewController: UIContextMenuInteractionDelegate {
-    func contextMenuInteraction(
-        _ interaction: UIContextMenuInteraction,
-        configurationForMenuAtLocation location: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        guard let anchorView = interaction.view,
-              let item = favoriteItem(forContextMenuAnchor: anchorView) else {
-            return nil
-        }
-        
-        switch item {
-        case let .bookmark(bookmark):
-            return FavoritesItemActions.configuration(
-                for: bookmark,
-                openInNewTab: { [weak self] in
-                    guard let self else {
-                        return
-                    }
-                    
-                    self.delegate?.homepageSection(self, didRequestOpenURL: bookmark.url, disposition: .newTab)
-                },
-                openInNewPrivateTab: { [weak self] in
-                    guard let self else {
-                        return
-                    }
-                    
-                    self.delegate?.homepageSection(self, didRequestOpenURL: bookmark.url, disposition: .newPrivateTab)
-                },
-                shareLink: { [weak self, weak anchorView] url in
-                    guard let self,
-                          let anchorView else {
-                        return
-                    }
-                    
-                    self.delegate?.homepageSection(
-                        self,
-                        didRequestShareURL: url,
-                        sourceView: anchorView
-                    )
-                },
-                editBookmark: { [weak self] in
-                    self?.presentBookmarkEditor(for: bookmark)
-                },
-                deleteBookmark: { [weak self] in
-                    self?.deleteFavoriteBookmark(bookmark)
-                }
-            )
-            
-        case let .folder(folder):
-            return FavoritesItemActions.configuration(
-                for: folder,
-                deleteFolder: { [weak self] in
-                    self?.deleteFavoriteFolder(folder)
-                }
-            )
-        }
-    }
-    
-    func contextMenuInteraction(
-        _ interaction: UIContextMenuInteraction,
-        willDisplayMenuFor configuration: UIContextMenuConfiguration,
-        animator: UIContextMenuInteractionAnimating?
-    ) {
-        cancelFavoriteReordering()
-    }
-    
-    func contextMenuInteraction(
-        _ interaction: UIContextMenuInteraction,
-        willEndFor configuration: UIContextMenuConfiguration,
-        animator: UIContextMenuInteractionAnimating?
-    ) {
-        cancelFavoriteReordering()
-        removeFavoriteContextMenuInteraction(interaction)
     }
 }

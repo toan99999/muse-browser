@@ -8,7 +8,7 @@
 import GeckoView
 import UIKit
 
-final class ContentView: UIView, UIGestureRecognizerDelegate {
+final class ContentView: UIView {
     struct ThumbnailGeometry {
         let fullFrame: CGRect
         let cropRect: CGRect
@@ -23,23 +23,6 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         static let phoneSearchFocusedBottomInset: CGFloat = 94
         static let focusedInputBottomClearance: CGFloat = 12
         static let focusedInputOffsetThreshold: CGFloat = 0.5
-        static let historyPreviewParallaxRatio: CGFloat = 0.33
-        static let historyTransitionOverlayMaximumAlpha: CGFloat = 0.12
-        static let historyTransitionProjectionDuration: CGFloat = 0.2
-        static let historyTransitionDuration: TimeInterval = 0.35
-    }
-    
-    private enum HistorySwipeDirection: Equatable {
-        case back
-        case forward
-    }
-    
-    private enum HistorySwipeState {
-        case idle // No history swipe is active.
-        case swiping(HistorySwipeDirection) // Gesture is tracking the user's drag.
-        case settling // Swipe completed; finish animation is running.
-        case loading // Finish animation ended; waiting for the new page to paint or load.
-        case resetting // Location changed without a load; reset on next run loop.
     }
     
     struct State: Equatable {
@@ -74,31 +57,41 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
     private var contentBottomOffset: CGFloat = 0
     private var toolbarTopOffset: CGFloat = 0
     private var contentTopInset: CGFloat = 0
+    private var scrollTopInset: CGFloat = 0
     private var contentBottomInset: CGFloat = 0
     private var webContentBottomOffset: CGFloat = 0
     private var focusedInputOffset: CGFloat = 0
+    private var transitionTransform: CGAffineTransform = .identity
     private var keyboardLayoutTask: Task<Void, Never>?
-    private var resizesPageWithToolbar = false
     
     private var canGoBack = false
     private var canGoForward = false
     private var backPreviewImage: UIImage?
     private var forwardPreviewImage: UIImage?
-    private var isHistorySwipeEnabled = false
-    private var historySwipeState = HistorySwipeState.idle
-    private var activeHistorySwipeDirection: HistorySwipeDirection?
+    private var backRequiresToolbar = false
+    private var forwardRequiresToolbar = false
+    private var isNavigationGestureEnabled = false
+    private var returnsToOpenerOnBack = false
+    private var returnsToOpenerWhenSwipeEnds = false
+    private var compositionPausedSession: GeckoSession?
     private var webContentSize: CGSize?
     
+    private let transitionClipView = TransitionClipView()
     private let webContentView = WebContentView()
     private let overlayContentView = OverlayContentView()
-    private let historyPreviewImageView = UIImageView()
-    private let historyTransitionOverlayView = UIView()
+    private lazy var navigationGestureController = NavigationGestureController(
+        gestureRecognizerView: self,
+        liveSwipeView: webContentView
+    )
     
     var onBack: (() -> Void)?
     var onForward: (() -> Void)?
-    var onHistorySwipeBegan: (() -> Void)?
-    var onHistorySwipeEnded: (() -> Void)?
-    var onVerticalScroll: ((CGFloat, CGFloat) -> Void)?
+    var onNavigationGestureBegan: (() -> Void)?
+    var onNavigationGestureWillEnd: ((_ cancelled: Bool, _ destinationRequiresToolbar: Bool) -> Void)?
+    var onNavigationGestureEnded: (() -> Void)?
+    var onScrollMetricsChange: ((WebContentView.ScrollMetrics) -> Void)?
+    var onScrollEnd: (() -> Void)?
+    var shouldScrollToTop: (() -> Bool)?
     var onAppearanceChanged: (() -> Void)?
     
     private var topConstraint: NSLayoutConstraint?
@@ -113,7 +106,7 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         configureAppearance()
         configureHierarchy()
         configureConstraints()
-        configureHistoryNavigation()
+        configureNavigationGestures()
         configureObservers()
         applyState()
     }
@@ -145,25 +138,18 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
     
     private func configureAppearance() {
         translatesAutoresizingMaskIntoConstraints = false
-        backgroundColor = .systemBackground
+        transitionClipView.backgroundColor = .systemBackground
+        transitionClipView.layer.cornerCurve = .continuous
     }
     
     private func configureHierarchy() {
         webContentView.translatesAutoresizingMaskIntoConstraints = false
-        historyPreviewImageView.translatesAutoresizingMaskIntoConstraints = false
-        historyTransitionOverlayView.translatesAutoresizingMaskIntoConstraints = false
         overlayContentView.translatesAutoresizingMaskIntoConstraints = false
-        historyPreviewImageView.isHidden = true
-        historyPreviewImageView.backgroundColor = .systemBackground
-        historyPreviewImageView.contentMode = .scaleAspectFill
-        historyPreviewImageView.clipsToBounds = true
-        historyTransitionOverlayView.isHidden = true
-        historyTransitionOverlayView.backgroundColor = .black
-        historyTransitionOverlayView.alpha = 0
-        addSubview(webContentView)
-        addSubview(historyPreviewImageView)
-        addSubview(historyTransitionOverlayView)
-        addSubview(overlayContentView)
+        transitionClipView.frame = bounds
+        transitionClipView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(transitionClipView)
+        transitionClipView.addSubview(webContentView)
+        transitionClipView.addSubview(overlayContentView)
     }
     
     private func configureConstraints() {
@@ -176,49 +162,19 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
             overlayContentView.leadingAnchor.constraint(equalTo: leadingAnchor),
             overlayContentView.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
-        
-        [historyPreviewImageView, historyTransitionOverlayView].forEach { contentView in
-            NSLayoutConstraint.activate([
-                contentView.leadingAnchor.constraint(equalTo: leadingAnchor),
-                contentView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            ])
-        }
     }
     
-    private func configureHistoryNavigation() {
-        let backGesture = UIScreenEdgePanGestureRecognizer(
-            target: self,
-            action: #selector(handleBackHistoryPan(_:))
-        )
-        backGesture.edges = .left
-        backGesture.delegate = self
-        addGestureRecognizer(backGesture)
+    private func configureNavigationGestures() {
+        navigationGestureController.delegate = self
         
-        let forwardGesture = UIScreenEdgePanGestureRecognizer(
-            target: self,
-            action: #selector(handleForwardHistoryPan(_:))
-        )
-        forwardGesture.edges = .right
-        forwardGesture.delegate = self
-        addGestureRecognizer(forwardGesture)
-        
-        webContentView.historySwipeDirectionsProvider = { [weak self] in
-            return self?.allowedTrackpadHistorySwipeDirections() ?? []
+        webContentView.onScrollMetricsChange = { [weak self] metrics in
+            self?.onScrollMetricsChange?(metrics)
         }
-        webContentView.onHistorySwipeDidStart = { [weak self] direction in
-            self?.beginTrackpadHistoryNavigation(direction)
+        webContentView.onScrollEnd = { [weak self] in
+            self?.onScrollEnd?()
         }
-        webContentView.onHistorySwipeDidUpdate = { [weak self] progress in
-            self?.updateTrackpadHistoryNavigation(progress)
-        }
-        webContentView.onHistorySwipeDidComplete = { [weak self] direction in
-            self?.completeTrackpadHistoryNavigation(direction)
-        }
-        webContentView.onHistorySwipeDidEnd = { [weak self] in
-            self?.endTrackpadHistoryNavigation()
-        }
-        webContentView.onVerticalScroll = { [weak self] delta, position in
-            self?.onVerticalScroll?(delta, position)
+        webContentView.shouldScrollToTop = { [weak self] in
+            return self?.shouldScrollToTop?() ?? true
         }
     }
     
@@ -261,13 +217,16 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         maxHeight: CGFloat,
         minHeight: CGFloat,
         contentTopInset: CGFloat,
+        scrollTopInset: CGFloat,
         contentBottomInset: CGFloat,
-        webContentBottomOffset: CGFloat
+        webContentBottomOffset: CGFloat,
+        anchor: GeckoDynamicToolbarAnchor
     ) {
-        defer { updateToolbarLayout() }
+        defer { updateToolbarLayout(anchor: anchor) }
         
         dynamicToolbarMaxHeight = maxHeight
         dynamicToolbarMinHeight = minHeight
+        self.scrollTopInset = scrollTopInset
         self.contentBottomInset = contentBottomInset
         guard abs(contentTopInset - self.contentTopInset) > 0.5
                 || abs(webContentBottomOffset - self.webContentBottomOffset) > 0.5 else {
@@ -280,16 +239,28 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         superview?.layoutIfNeeded()
     }
     
-    func applyToolbarOffsets(top: CGFloat, bottom: CGFloat, resizesPage: Bool, refresh: Bool = false) {
+    func applyToolbarOffsets(
+        top: CGFloat,
+        bottom: CGFloat,
+        scrollBottomInset: CGFloat,
+        anchor: GeckoDynamicToolbarAnchor,
+        refresh: Bool = false,
+        isAnimating: Bool = false
+    ) {
         let contentBottomOffset = -bottom
-        guard refresh || top != toolbarTopOffset || contentBottomOffset != self.contentBottomOffset
-                || resizesPage != resizesPageWithToolbar else {
+        let offsetsChanged = top != toolbarTopOffset
+        || contentBottomOffset != self.contentBottomOffset
+        || scrollBottomInset != contentBottomInset
+        guard refresh || offsetsChanged else {
             return
         }
+        let bottomInsetGrowth = scrollBottomInset - contentBottomInset
+        let anchorsBottom = anchor == .bottom
+        || bottomInsetGrowth > 0 && webContentView.reduceBottomBounce(by: bottomInsetGrowth)
         toolbarTopOffset = top
-        resizesPageWithToolbar = resizesPage
         self.contentBottomOffset = contentBottomOffset
-        updateToolbarLayout()
+        contentBottomInset = scrollBottomInset
+        updateToolbarLayout(anchor: anchorsBottom ? .bottom : anchor, isAnimating: isAnimating)
     }
     
     func configureLayout(
@@ -301,13 +272,7 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         webContentBottomConstraint = bottomConstraint
         webContentView.extendPageBackground(from: topAnchor, to: bottomAnchor)
         webContentView.positionErrorView(from: topAnchor, to: bottomAnchor, viewport: self)
-        webContentView.positionRefreshIndicator(below: self.topAnchor)
-        [historyPreviewImageView, historyTransitionOverlayView].forEach { contentView in
-            NSLayoutConstraint.activate([
-                contentView.topAnchor.constraint(equalTo: topAnchor),
-                contentView.bottomAnchor.constraint(equalTo: webContentView.bottomAnchor),
-            ])
-        }
+        webContentView.positionRefreshControl(below: self.topAnchor)
         overlayContentView.topAnchor.constraint(equalTo: topAnchor).isActive = true
         overlayContentView.bottomAnchor.constraint(equalTo: bottomAnchor).isActive = true
         overlayContentView.configureContentLayout(
@@ -316,42 +281,47 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         )
     }
     
-    private func updateToolbarLayout() {
-        let toolbarHeight = resizesPageWithToolbar
-        ? dynamicToolbarMaxHeight - toolbarTopOffset + contentBottomOffset
-        : dynamicToolbarMaxHeight
-        session?.setDynamicToolbarMaxHeight(toolbarHeight, minHeight: dynamicToolbarMinHeight)
+    private func updateToolbarLayout(
+        anchor: GeckoDynamicToolbarAnchor = .topWhenAtTop,
+        isAnimating: Bool = false
+    ) {
+        webContentView.setHiddenTopBarHeight(toolbarTopOffset)
+        session?.setDynamicToolbarMaxHeight(dynamicToolbarMaxHeight, minHeight: dynamicToolbarMinHeight)
         session?.setContentOffsets(
-            top: resizesPageWithToolbar ? 0 : -toolbarTopOffset,
-            bottom: resizesPageWithToolbar ? 0 : contentBottomOffset,
-            topInset: layoutTopInset,
+            top: -toolbarTopOffset,
+            bottom: contentBottomOffset,
+            topInset: contentTopInset,
+            scrollTopInset: scrollTopInset,
             bottomInset: contentBottomInset,
-            contentTranslationY: transform.ty
+            contentTranslationY: transform.ty,
+            anchor: anchor,
+            isAnimating: isAnimating
         )
-    }
-    
-    private var layoutTopInset: CGFloat {
-        return contentTopInset - (resizesPageWithToolbar ? toolbarTopOffset : 0)
     }
     
     private func applyLayoutState(
         topAnchor: NSLayoutYAxisAnchor,
         bottomAnchor: NSLayoutYAxisAnchor
     ) {
-        let nextTopConstraint = self.topAnchor.constraint(equalTo: topAnchor)
-        let nextBottomConstraint = self.bottomAnchor.constraint(equalTo: bottomAnchor)
-        guard canActivateConstraints([nextTopConstraint, nextBottomConstraint]) else {
-            return
+        let usesSameAnchors = topConstraint?.secondAnchor === topAnchor
+        && bottomConstraint?.secondAnchor === bottomAnchor
+        if !usesSameAnchors {
+            let nextTopConstraint = self.topAnchor.constraint(equalTo: topAnchor)
+            let nextBottomConstraint = self.bottomAnchor.constraint(equalTo: bottomAnchor)
+            guard canActivateConstraints([nextTopConstraint, nextBottomConstraint]) else {
+                return
+            }
+            
+            topConstraint?.isActive = false
+            bottomConstraint?.isActive = false
+            
+            NSLayoutConstraint.activate([nextTopConstraint, nextBottomConstraint])
+            topConstraint = nextTopConstraint
+            bottomConstraint = nextBottomConstraint
         }
         
-        topConstraint?.isActive = false
-        bottomConstraint?.isActive = false
-        
-        NSLayoutConstraint.activate([nextTopConstraint, nextBottomConstraint])
-        topConstraint = nextTopConstraint
-        bottomConstraint = nextBottomConstraint
         updateLayoutOffsets()
-        transform = focusedInputTransform
+        transform = contentTransform
         updatePullToRefreshAvailability()
     }
     
@@ -402,6 +372,10 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
             return .identity
         }
         return CGAffineTransform(translationX: 0, y: -focusedInputOffset)
+    }
+    
+    private var contentTransform: CGAffineTransform {
+        return focusedInputTransform.concatenating(transitionTransform)
     }
     
     // MARK: - Focused Input Relocation
@@ -486,7 +460,7 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
     
     private func animateLayout(duration: TimeInterval, options: UIView.AnimationOptions) {
         guard duration > 0 else {
-            transform = focusedInputTransform
+            transform = contentTransform
             superview?.layoutIfNeeded()
             return
         }
@@ -496,7 +470,7 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
             delay: 0,
             options: [options, .beginFromCurrentState, .allowUserInteraction]
         ) {
-            self.transform = self.focusedInputTransform
+            self.transform = self.contentTransform
             self.superview?.layoutIfNeeded()
         }
     }
@@ -542,7 +516,7 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
     // MARK: - Session
     
     func setTab(_ tab: Tab?, pageBackgroundColor: UIColor? = nil) {
-        resetHistoryNavigation()
+        navigationGestureController.reset()
         self.session = tab?.session
         resetFocusedInputRelocation()
         webContentView.setTab(tab, pageBackgroundColor: pageBackgroundColor)
@@ -556,12 +530,8 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         onAppearanceChanged?()
     }
     
-    func resetScrollTracking() {
-        webContentView.resetScrollTracking()
-    }
-    
-    func didFinishLoading(session: GeckoSession) {
-        webContentView.didFinishLoading(session: session)
+    func updateRestorationThumbnail(for tab: Tab) {
+        webContentView.updateRestorationThumbnail(for: tab, animated: true)
     }
     
     func isDisplaying(session: GeckoSession) -> Bool {
@@ -595,320 +565,68 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         webContentView.addWebViewInteraction(interaction)
     }
     
+    func addWebViewGestureRecognizer(_ recognizer: UIGestureRecognizer) {
+        webContentView.addWebViewGestureRecognizer(recognizer)
+    }
+    
+    var isTouchingPage: Bool {
+        return webContentView.isTouchingPage
+    }
+    
+    var touchHandling: GeckoInputHandling? {
+        return webContentView.touchHandling
+    }
+    
+    var isTouchHeldByPage: Bool {
+        return webContentView.isTouchHeldByPage
+    }
+    
+    var isPageFirstResponder: Bool {
+        return session?.engineView?.isFirstResponder == true
+    }
+    
+    func resignPageFirstResponder() {
+        _ = session?.engineView?.resignFirstResponder()
+    }
+    
     // MARK: - History Navigation
     
     func setHistoryNavigation(
         canGoBack: Bool,
         canGoForward: Bool,
+        returnsToOpenerOnBack: Bool,
         backPreviewImage: UIImage?,
         forwardPreviewImage: UIImage?,
-        isSwipeEnabled: Bool
+        backRequiresToolbar: Bool,
+        forwardRequiresToolbar: Bool,
+        isNavigationGestureEnabled: Bool
     ) {
         self.canGoBack = canGoBack
         self.canGoForward = canGoForward
+        self.returnsToOpenerOnBack = returnsToOpenerOnBack
         self.backPreviewImage = backPreviewImage
         self.forwardPreviewImage = forwardPreviewImage
-        isHistorySwipeEnabled = isSwipeEnabled
+        self.backRequiresToolbar = backRequiresToolbar
+        self.forwardRequiresToolbar = forwardRequiresToolbar
+        self.isNavigationGestureEnabled = isNavigationGestureEnabled
     }
     
-    @objc private func handleBackHistoryPan(_ gesture: UIScreenEdgePanGestureRecognizer) {
-        handleHistoryPan(gesture, direction: .back)
-    }
-    
-    @objc private func handleForwardHistoryPan(_ gesture: UIScreenEdgePanGestureRecognizer) {
-        handleHistoryPan(gesture, direction: .forward)
-    }
-    
-    private func handleHistoryPan(
-        _ gesture: UIScreenEdgePanGestureRecognizer,
-        direction: HistorySwipeDirection
-    ) {
-        switch gesture.state {
-        case .began:
-            beginHistoryNavigation(direction)
-        case .changed:
-            updateHistoryNavigation(gesture, direction: direction)
-        case .ended:
-            finishHistoryNavigation(gesture, direction: direction, cancelled: false)
-        case .cancelled, .failed:
-            finishHistoryNavigation(gesture, direction: direction, cancelled: true)
-        default:
-            break
-        }
-    }
-    
-    private func beginHistoryNavigation(_ direction: HistorySwipeDirection) {
-        guard case .idle = historySwipeState else {
-            return
-        }
-        
-        onHistorySwipeBegan?()
-        historySwipeState = .swiping(direction)
-        activeHistorySwipeDirection = direction
-        updatePullToRefreshAvailability()
-        historyPreviewImageView.image = direction == .back ? backPreviewImage : forwardPreviewImage
-        historyPreviewImageView.isHidden = false
-        historyTransitionOverlayView.isHidden = false
-        
-        let width = bounds.width
+    private func navigate(in direction: NavigationGestureController.Direction) {
         switch direction {
         case .back:
-            insertSubview(historyPreviewImageView, belowSubview: webContentView)
-            insertSubview(historyTransitionOverlayView, belowSubview: webContentView)
-            historyPreviewImageView.transform = CGAffineTransform(
-                translationX: -width * UX.historyPreviewParallaxRatio, y: 0
-            )
-            updateHistoryTransitionOverlay(direction: direction, progress: 0)
+            onBack?()
         case .forward:
-            insertSubview(historyTransitionOverlayView, aboveSubview: webContentView)
-            insertSubview(historyPreviewImageView, aboveSubview: historyTransitionOverlayView)
-            historyPreviewImageView.transform = CGAffineTransform(translationX: width, y: 0)
-            updateHistoryTransitionOverlay(direction: direction, progress: 0)
+            onForward?()
         }
-        historyTransitionOverlayView.transform = .identity
-    }
-    
-    private func updateHistoryNavigation(
-        _ gesture: UIScreenEdgePanGestureRecognizer,
-        direction: HistorySwipeDirection
-    ) {
-        let progress = historyNavigationProgress(for: gesture, direction: direction)
-        updateHistoryNavigation(progress: progress, direction: direction)
-    }
-    
-    private func updateHistoryNavigation(
-        progress: CGFloat,
-        direction: HistorySwipeDirection
-    ) {
-        guard case .swiping(let activeDirection) = historySwipeState,
-              activeDirection == direction else {
-            return
-        }
-        
-        let width = bounds.width
-        switch direction {
-        case .back:
-            webContentView.transform = CGAffineTransform(translationX: width * progress, y: 0)
-            historyPreviewImageView.transform = CGAffineTransform(
-                translationX: -width * UX.historyPreviewParallaxRatio * (1 - progress), y: 0
-            )
-        case .forward:
-            historyPreviewImageView.transform = CGAffineTransform(
-                translationX: width * (1 - progress), y: 0
-            )
-        }
-        updateHistoryTransitionOverlay(direction: direction, progress: progress)
-    }
-    
-    private func finishHistoryNavigation(
-        _ gesture: UIScreenEdgePanGestureRecognizer,
-        direction: HistorySwipeDirection,
-        cancelled: Bool
-    ) {
-        guard case .swiping(let activeDirection) = historySwipeState,
-              activeDirection == direction else {
-            resetHistoryNavigation()
-            return
-        }
-        
-        let progress = historyNavigationProgress(for: gesture, direction: direction)
-        let velocityX = gesture.velocity(in: self).x
-        let directionalVelocity: CGFloat
-        switch direction {
-        case .back:
-            directionalVelocity = max(velocityX, 0)
-        case .forward:
-            directionalVelocity = max(-velocityX, 0)
-        }
-        
-        let width = bounds.width
-        let projectedDistance = width * progress
-        + directionalVelocity * UX.historyTransitionProjectionDuration
-        let shouldComplete = !cancelled && projectedDistance >= width
-        
-        settleHistoryNavigation(
-            direction: direction,
-            shouldComplete: shouldComplete,
-            velocityX: velocityX
-        )
-    }
-    
-    private func settleHistoryNavigation(
-        direction: HistorySwipeDirection,
-        shouldComplete: Bool,
-        velocityX: CGFloat
-    ) {
-        let width = bounds.width
-        UIView.animate(
-            withDuration: UX.historyTransitionDuration,
-            delay: 0,
-            usingSpringWithDamping: 1,
-            initialSpringVelocity: abs(velocityX) / max(width, 1),
-            options: [.beginFromCurrentState, .allowUserInteraction]
-        ) {
-            if shouldComplete {
-                self.historySwipeState = .settling
-                switch direction {
-                case .back:
-                    self.webContentView.transform = CGAffineTransform(translationX: width, y: 0)
-                    self.historyPreviewImageView.transform = .identity
-                    self.updateHistoryTransitionOverlay(direction: direction, progress: 1)
-                case .forward:
-                    self.historyPreviewImageView.transform = .identity
-                    self.updateHistoryTransitionOverlay(direction: direction, progress: 1)
-                }
-            } else {
-                self.webContentView.transform = .identity
-                switch direction {
-                case .back:
-                    self.historyPreviewImageView.transform = CGAffineTransform(
-                        translationX: -width * UX.historyPreviewParallaxRatio, y: 0
-                    )
-                    self.updateHistoryTransitionOverlay(direction: direction, progress: 0)
-                case .forward:
-                    self.historyPreviewImageView.transform = CGAffineTransform(translationX: width, y: 0)
-                    self.updateHistoryTransitionOverlay(direction: direction, progress: 0)
-                }
-            }
-        } completion: { _ in
-            guard shouldComplete else {
-                self.resetHistoryNavigation()
-                return
-            }
-            
-            self.historySwipeState = .loading
-            switch direction {
-            case .back:
-                self.onBack?()
-            case .forward:
-                self.onForward?()
-            }
-        }
-    }
-    
-    private func historyNavigationProgress(
-        for gesture: UIScreenEdgePanGestureRecognizer,
-        direction: HistorySwipeDirection
-    ) -> CGFloat {
-        let translationX = gesture.translation(in: self).x
-        let distance: CGFloat
-        switch direction {
-        case .back:
-            distance = translationX
-        case .forward:
-            distance = -translationX
-        }
-        return min(max(distance / max(bounds.width, 1), 0), 1)
-    }
-    
-    private func allowedTrackpadHistorySwipeDirections() -> GeckoEdgeSwipeDirections {
-        guard canBeginHistoryNavigation else {
-            return []
-        }
-        
-        var directions: GeckoEdgeSwipeDirections = []
-        if canGoBack {
-            directions.insert(.left)
-        }
-        if canGoForward {
-            directions.insert(.right)
-        }
-        return directions
-    }
-    
-    private func beginTrackpadHistoryNavigation(_ direction: GeckoEdgeSwipeDirections) {
-        guard let direction = historySwipeDirection(from: direction) else {
-            return
-        }
-        beginHistoryNavigation(direction)
-    }
-    
-    private func updateTrackpadHistoryNavigation(_ progress: CGFloat) {
-        guard let direction = activeHistorySwipeDirection else {
-            return
-        }
-        updateHistoryNavigation(
-            progress: min(max(progress, 0), 1),
-            direction: direction
-        )
-    }
-    
-    private func completeTrackpadHistoryNavigation(_ direction: GeckoEdgeSwipeDirections) {
-        guard let direction = historySwipeDirection(from: direction),
-              direction == activeHistorySwipeDirection,
-              case .swiping(let activeDirection) = historySwipeState,
-              activeDirection == direction else {
-            return
-        }
-        
-        settleHistoryNavigation(
-            direction: direction,
-            shouldComplete: true,
-            velocityX: 0
-        )
-    }
-    
-    private func endTrackpadHistoryNavigation() {
-        guard case .swiping = historySwipeState else {
-            return
-        }
-        resetHistoryNavigation()
-    }
-    
-    private func historySwipeDirection(
-        from direction: GeckoEdgeSwipeDirections
-    ) -> HistorySwipeDirection? {
-        if direction.contains(.left) {
-            return .back
-        }
-        if direction.contains(.right) {
-            return .forward
-        }
-        return nil
-    }
-    
-    private func updateHistoryTransitionOverlay(
-        direction: HistorySwipeDirection,
-        progress: CGFloat
-    ) {
-        let leadingEdgeProgress: CGFloat
-        switch direction {
-        case .back:
-            leadingEdgeProgress = 1 - progress
-        case .forward:
-            leadingEdgeProgress = progress
-        }
-        
-        historyTransitionOverlayView.alpha = UX.historyTransitionOverlayMaximumAlpha * leadingEdgeProgress
-    }
-    
-    private func resetHistoryNavigation() {
-        webContentView.transform = .identity
-        historyPreviewImageView.transform = .identity
-        historyTransitionOverlayView.transform = .identity
-        historyPreviewImageView.image = nil
-        historyPreviewImageView.isHidden = true
-        historyTransitionOverlayView.alpha = 0
-        historyTransitionOverlayView.isHidden = true
-        historySwipeState = .idle
-        activeHistorySwipeDirection = nil
-        updatePullToRefreshAvailability()
-        onHistorySwipeEnded?()
     }
     
     private func updatePullToRefreshAvailability() {
-        let isHistoryNavigationIdle: Bool
-        if case .idle = historySwipeState {
-            isHistoryNavigationIdle = true
-        } else {
-            isHistoryNavigationIdle = false
-        }
         let isEnabled = session != nil &&
         state == .browsing &&
         webContentView.visibility == .visible &&
         layoutState.mode != .fullscreen &&
         Prefs.AppearanceSettings.pullToRefreshEnabled &&
-        isHistoryNavigationIdle
+        !navigationGestureController.isActive
         webContentView.setPullToRefreshEnabled(isEnabled)
     }
     
@@ -917,55 +635,25 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
     }
     
     func finishHistoryLoad() {
-        switch historySwipeState {
-        case .loading, .resetting:
-            resetHistoryNavigation()
-        case .idle, .swiping, .settling:
-            break
-        }
+        navigationGestureController.navigationDidRender()
     }
     
     func noteHistoryLocationChange(isLoading: Bool) {
-        switch historySwipeState {
-        case .loading where !isLoading:
-            scheduleHistoryLocationReset()
-        case .idle, .swiping, .settling, .loading, .resetting:
-            break
+        guard !isLoading else {
+            return
         }
-    }
-    
-    private func scheduleHistoryLocationReset() {
-        historySwipeState = .resetting
+        
         DispatchQueue.main.async { [weak self] in
-            guard let self,
-                  case .resetting = self.historySwipeState else {
-                return
-            }
-            
-            self.resetHistoryNavigation()
+            self?.navigationGestureController.navigationDidRender()
         }
     }
     
-    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard gestureRecognizer is UIScreenEdgePanGestureRecognizer,
-              canBeginHistoryNavigation else {
+    private var canBeginNavigationGesture: Bool {
+        guard !navigationGestureController.isActive else {
             return false
         }
         
-        if let backGesture = gestureRecognizer as? UIScreenEdgePanGestureRecognizer,
-           backGesture.edges == .left {
-            return canGoBack
-        }
-        
-        return canGoForward
-    }
-    
-    private var canBeginHistoryNavigation: Bool {
-        guard case .idle = historySwipeState else {
-            return false
-        }
-        
-        return isHistorySwipeEnabled &&
+        return isNavigationGestureEnabled &&
         state == .browsing &&
         webContentView.visibility == .visible
     }
@@ -973,11 +661,38 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
     // MARK: - Presentation
     
     func setTransitionTransform(_ transform: CGAffineTransform) {
-        self.transform = transform
+        transitionTransform = transform
+        self.transform = contentTransform
     }
     
     func setTransitionHidden(_ hidden: Bool) {
         isHidden = hidden
+    }
+    
+    func setTransitionClip(_ clipRect: CGRect?, cornerRadius: CGFloat) {
+        let isClipping = clipRect != nil
+        let frame = clipRect ?? bounds
+        transitionClipView.layer.cornerRadius = isClipping ? cornerRadius : 0
+        guard transitionClipView.frame != frame || transitionClipView.clipsToBounds != isClipping else {
+            return
+        }
+        
+        transitionClipView.frame = frame
+        transitionClipView.clipsToBounds = isClipping
+        transitionClipView.setNeedsLayout()
+        transitionClipView.layoutIfNeeded()
+    }
+    
+    func setTransitionInteractionEnabled(_ enabled: Bool) {
+        guard isUserInteractionEnabled != enabled else {
+            return
+        }
+        
+        if !enabled {
+            endEditing(true)
+        }
+        
+        isUserInteractionEnabled = enabled
     }
     
     func frame(in view: UIView) -> CGRect {
@@ -1024,8 +739,8 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         )
     }
     
-    func makeWebThumbnail() -> UIImage? {
-        return webContentView.makeThumbnail()
+    func makeWebThumbnail(completion: @escaping (UIImage?) -> Void) {
+        webContentView.makeThumbnail(completion: completion)
     }
     
     // MARK: - Overlay Hosting
@@ -1038,11 +753,102 @@ final class ContentView: UIView, UIGestureRecognizerDelegate {
         overlayContentView.setController(viewController, for: page, in: parentViewController)
     }
     
+    func setOverlayControllerDisappeared(for page: OverlayContentView.Page) {
+        overlayContentView.setAppearance(false, for: page)
+    }
+    
     func layoutOverlayIfNeeded() {
         overlayContentView.layoutIfNeeded()
     }
     
     func removeOverlayController(for page: OverlayContentView.Page) {
         overlayContentView.removeController(for: page)
+    }
+}
+
+// MARK: - NavigationGestureControllerDelegate
+
+extension ContentView: NavigationGestureControllerDelegate {
+    func navigationGestureController(
+        _ controller: NavigationGestureController,
+        canSwipeIn direction: NavigationGestureController.Direction
+    ) -> Bool {
+        guard canBeginNavigationGesture else {
+            return false
+        }
+        
+        return direction == .back ? canGoBack : canGoForward
+    }
+    
+    func navigationGestureController(
+        _ controller: NavigationGestureController,
+        snapshotFor direction: NavigationGestureController.Direction
+    ) -> UIImage? {
+        return direction == .back ? backPreviewImage : forwardPreviewImage
+    }
+    
+    func navigationGestureControllerDidBeginNavigationGesture(_ controller: NavigationGestureController) {
+        onNavigationGestureBegan?()
+        updatePullToRefreshAvailability()
+    }
+    
+    func navigationGestureController(
+        _ controller: NavigationGestureController,
+        willEndNavigationGestureIn direction: NavigationGestureController.Direction,
+        cancelled: Bool
+    ) {
+        let destinationRequiresToolbar = direction == .back ? backRequiresToolbar : forwardRequiresToolbar
+        onNavigationGestureWillEnd?(cancelled, !cancelled && destinationRequiresToolbar)
+    }
+    
+    func navigationGestureController(
+        _ controller: NavigationGestureController,
+        willEndNavigationGestureNavigatingIn direction: NavigationGestureController.Direction
+    ) {
+        compositionPausedSession = session
+        session?.pauseComposition()
+        
+        returnsToOpenerWhenSwipeEnds = direction == .back && returnsToOpenerOnBack
+        guard !returnsToOpenerWhenSwipeEnds else {
+            return
+        }
+        
+        navigate(in: direction)
+    }
+    
+    func navigationGestureController(
+        _ controller: NavigationGestureController,
+        didEndNavigationGestureNavigatingIn direction: NavigationGestureController.Direction
+    ) {
+        resumeComposition()
+        guard returnsToOpenerWhenSwipeEnds else {
+            return
+        }
+        
+        returnsToOpenerWhenSwipeEnds = false
+        onBack?()
+    }
+    
+    func navigationGestureControllerDidRemoveSnapshot(_ controller: NavigationGestureController) {
+        resumeComposition()
+        updatePullToRefreshAvailability()
+        onNavigationGestureEnded?()
+    }
+    
+    private func resumeComposition() {
+        guard let session = compositionPausedSession else {
+            return
+        }
+        
+        compositionPausedSession = nil
+        session.resumeComposition { [weak self] in
+            self?.navigationGestureController.didRepaintAfterNavigation()
+        }
+    }
+}
+
+private final class TransitionClipView: UIView {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        return true
     }
 }
