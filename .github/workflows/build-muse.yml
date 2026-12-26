@@ -75,7 +75,11 @@ jobs:
       build_normal_ipa: false
       build_trollstore_tipa: true
       build_jailbroken_ipa: false
-      build_mode: ${{ inputs.build_mode || 'auto' }}
+      # Phase 2 opt2test (GPT review 26/12/2026): fallback khi push (không có
+      # workflow_dispatch.inputs) là app-only, không auto — push không bao giờ
+      # tự fallback sang full build Gecko khi thiếu prebuilt. Chạy tay vẫn
+      # chọn được auto/engine-only qua input.
+      build_mode: ${{ inputs.build_mode || 'app-only' }}
       build_omnijar: ${{ inputs.build_omnijar || false }}
       # Quy tắc cứng MuSe (26/12/2026): khóa chết strip_gecko_symbols = false
       # kể cả khi ai đó lỡ tick trên giao diện workflow_dispatch.
