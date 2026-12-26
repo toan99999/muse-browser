@@ -67,19 +67,81 @@ rsync -ptrlL --delete --delete-excluded \
 	--exclude ".purgecaches" \
 	"${GECKO_DIST_BIN}/" "${GECKOVIEW_FW_FRAMEWORKS}"
 
-# B.6: chép runtime omni.ja đã stage vào GeckoView.framework/Frameworks/
-# (chỉ khi file tồn tại; vòng thử đầu giữ default-theme/ BÊN NGOÀI omni.ja).
-if [ -n "${OMNIJA_PATH}" ] && [ -f "${OMNIJA_PATH}" ]; then
+# B.6/opt3test: omni.ja (opt-in qua OMNIJA_PATH tuong minh).
+# OMNIJA_PATH dat ma file khong ton tai la FAIL CUNG (khong fallback
+# am tham ban file le). Khi omni ON: default-theme nam TRONG jar
+# (dang ky resource trong chrome.manifest noi bo), khong chep ban le
+# va khong tao chrome.manifest le. Khi omni OFF: giu nguyen hanh vi
+# opt2test (theme le + dong resource trong chrome.manifest le).
+if [ -n "${OMNIJA_PATH}" ]; then
+	if [ ! -f "${OMNIJA_PATH}" ]; then
+		echo "AddGecko.sh: ERROR: OMNIJA_PATH=${OMNIJA_PATH} khong ton tai (omni.ja bat buoc khi da dat bien)." >&2
+		exit 1
+	fi
 	cp -fL "${OMNIJA_PATH}" "${GECKOVIEW_FW_FRAMEWORKS}/omni.ja"
-fi
-
-# default theme missing error fix
-mkdir -p "${GECKOVIEW_FW_FRAMEWORKS}/default-theme"
-cp -RfL "${DEFAULT_THEME_SRC}/" "${GECKOVIEW_FW_FRAMEWORKS}/default-theme/"
-# B.4: grep -qF trước khi ghi để không nhân đôi dòng resource khi chạy lại
-# trên cùng thư mục đích (GPT cảnh báo).
-if ! grep -qF "resource default-theme file:default-theme/" "${GECKOVIEW_FW_FRAMEWORKS}/chrome.manifest" 2>/dev/null; then
-	echo "resource default-theme file:default-theme/" >> "${GECKOVIEW_FW_FRAMEWORKS}/chrome.manifest"
+	# B4: xac minh omni.ja truoc khi xoa bat ky file le nao: entry bat
+	# buoc (greprefs.js, chrome.manifest co resource default-theme,
+	# default-theme/*) va SHA-256 tung entry khop file le tuong ung
+	# (tru chrome.manifest da bo sung dong default-theme va
+	# default-theme/* khong co ban le trong dist). Chi xoa dung cac
+	# file le da xac minh nam trong jar, khong rm -rf theo danh sach
+	# thu muc hardcode. defaults/pref/ duoc tao lai ben duoi cho
+	# 00-muse-prefs.js (nam NGOAI omni.ja).
+	OMNIJA_DEST="${GECKOVIEW_FW_FRAMEWORKS}/omni.ja" \
+	GRE_DIR="${GECKOVIEW_FW_FRAMEWORKS}" python3 - <<'PYEOF'
+import hashlib, os, sys, zipfile
+gre = os.environ["GRE_DIR"]
+omni = os.environ["OMNIJA_DEST"]
+def fail(msg):
+    print(f"AddGecko.sh: ERROR: omni.ja verify: {msg}", file=sys.stderr)
+    sys.exit(1)
+with zipfile.ZipFile(omni) as jar:
+    names = [n for n in jar.namelist() if not n.endswith("/")]
+    for required in ("greprefs.js", "chrome.manifest"):
+        if required not in names:
+            fail(f"missing {required}")
+    if not any(n.startswith("default-theme/") for n in names):
+        fail("missing default-theme/* entries")
+    manifest = jar.read("chrome.manifest")
+    if b"resource default-theme default-theme/" not in manifest:
+        fail("chrome.manifest lacks resource default-theme line")
+    verified_loose = []
+    for name in names:
+        if name == "chrome.manifest" or name.startswith("default-theme/"):
+            continue
+        loose = os.path.join(gre, name)
+        if not os.path.isfile(loose):
+            fail(f"entry {name} has no loose counterpart to verify")
+        digest = hashlib.sha256()
+        with open(loose, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if hashlib.sha256(jar.read(name)).hexdigest() != digest.hexdigest():
+            fail(f"sha256 mismatch for {name}")
+        verified_loose.append(loose)
+for loose in verified_loose:
+    os.remove(loose)
+# chrome.manifest le khong con tac dung khi GRE omnijar nap (chi doc
+# ban trong jar); xoa de khong tro toi file le da xoa.
+loose_manifest = os.path.join(gre, "chrome.manifest")
+if os.path.isfile(loose_manifest):
+    os.remove(loose_manifest)
+# Don thu muc rong con lai sau khi xoa file le da xac minh.
+for dirpath, dirnames, filenames in os.walk(gre, topdown=False):
+    if dirpath == gre:
+        continue
+    if not os.listdir(dirpath):
+        os.rmdir(dirpath)
+print(f"AddGecko.sh: omni.ja verified, removed {len(verified_loose)} loose duplicates.")
+PYEOF
+else
+	# default theme missing error fix (omni OFF, hanh vi opt2test)
+	mkdir -p "${GECKOVIEW_FW_FRAMEWORKS}/default-theme"
+	cp -RfL "${DEFAULT_THEME_SRC}/" "${GECKOVIEW_FW_FRAMEWORKS}/default-theme/"
+	# B.4: grep -qF truoc khi ghi de khong nhan doi dong resource.
+	if ! grep -qF "resource default-theme file:default-theme/" "${GECKOVIEW_FW_FRAMEWORKS}/chrome.manifest" 2>/dev/null; then
+		echo "resource default-theme file:default-theme/" >> "${GECKOVIEW_FW_FRAMEWORKS}/chrome.manifest"
+	fi
 fi
 
 # Phase 2 opt2test (26/12/2026): chép pref riêng của MuSe vào
