@@ -9,7 +9,6 @@
 #import "JITErrors.h"
 #import "JITSupport.h"
 #import "JITUtils.h"
-#import "LockdownTunnel.h"
 #import "Utils.h"
 #include <sys/stat.h>
 #include <errno.h>
@@ -28,15 +27,6 @@
 @end
 
 @implementation JITEnabler
-
-+ (JITEnabler *)shared {
-    static JITEnabler *sharedEnabler = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sharedEnabler = [[self alloc] init];
-    });
-    return sharedEnabler;
-}
 
 - (instancetype)init {
     self = [super init];
@@ -133,12 +123,18 @@
         DebugSession session = {0};
         IdeviceFfiError *ffiError = NULL;
         
-        if (!connectDebugSession(provider, &session, NULL)) {
+        BOOL connected = connectDebugSession(provider, &session, NULL);
+        if (!connected) {
             [self discardProvider:provider];
+            releaseDeviceProvider(provider);
             
             provider = [self getProvider:error];
-            if (!provider || !connectDebugSession(provider, &session, error)) return NO;
+            if (!provider) return NO;
+            connected = connectDebugSession(provider, &session, error);
         }
+        
+        releaseDeviceProvider(provider);
+        if (!connected) return NO;
         
         ProcessControlHandle *processControl = NULL;
         ffiError = process_control_new(session.remoteServer, &processControl);
@@ -199,7 +195,7 @@
 }
 
 - (void)prewarm {
-    [self getProvider:NULL];
+    releaseDeviceProvider([self getProvider:NULL]);
 }
 
 - (void)detachAllJITSessions {
@@ -216,9 +212,9 @@
     
     dispatch_sync(self.providerQueue, ^{
         if (!self.sharedProvider) {
-            self.sharedProvider = self.usesLockdownTunnel
-            ? createLockdownDeviceProvider(pairingFilePath(), &providerError)
-            : createDeviceProvider(pairingFilePath(), @"10.7.0.1", &providerError);
+            self.sharedProvider = self.usesLoopbackVPN
+            ? createDeviceProvider(pairingFilePath(), @"10.7.0.1", &providerError)
+            : createLockdownDeviceProvider(pairingFilePath(), &providerError);
             self.didEnsureDDIMounted = NO;
         }
         
@@ -231,6 +227,7 @@
         }
         
         provider = self.sharedProvider;
+        if (provider) retainDeviceProvider(provider);
     });
     
     if (!provider && error) *error = providerError;
@@ -239,15 +236,14 @@
 
 - (void)discardProvider:(DeviceProvider *)provider {
     dispatch_sync(self.providerQueue, ^{
-        if (self.sharedProvider == provider) self.sharedProvider = NULL;
+        if (self.sharedProvider != provider) return;
+        self.sharedProvider = NULL;
+        releaseDeviceProvider(provider);
     });
 }
 
 - (void)dealloc {
-    if (_sharedProvider) {
-        freeDeviceProvider(_sharedProvider);
-        _sharedProvider = NULL;
-    }
+    releaseDeviceProvider(_sharedProvider);
 }
 
 @end
