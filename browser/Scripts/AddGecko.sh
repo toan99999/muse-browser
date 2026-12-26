@@ -82,5 +82,24 @@ if ! grep -qF "resource default-theme file:default-theme/" "${GECKOVIEW_FW_FRAME
 	echo "resource default-theme file:default-theme/" >> "${GECKOVIEW_FW_FRAMEWORKS}/chrome.manifest"
 fi
 
+# Phase 2 opt2test (26/12/2026): chép pref riêng của MuSe vào
+# defaults/pref/ SAU rsync --delete (rsync sẽ xóa file lạ trong đích) và
+# TRƯỚC codesign cuối. File nguồn nằm ngoài patches/** và engine/**
+# (browser/Configs/, SRCROOT = browser/) nên ENGINE_ID không đổi.
+# Tên đích 00-muse-prefs.js: Gecko nạp defaults/pref/*.js theo thứ tự
+# alphabet giảm dần (Z->A) sau greprefs.js (GPT đối chiếu source 162.0.2),
+# nên 00- được nạp SAU mobile.js/PdfJsDefaultPrefs.js và thắng khi trùng
+# pref; zz- sẽ ngược lại.
+# Fail cứng nếu thiếu file nguồn: build thiếu prefs lặng lẽ còn tệ hơn
+# build fail rõ ràng. defaults/pref/ đã có sẵn từ dist (mobile.js) nhưng
+# mkdir -p cho chắc khi dist đổi layout.
+MUSE_PREFS_SRC="${SRCROOT}/Configs/muse-prefs.js"
+if [ ! -f "${MUSE_PREFS_SRC}" ]; then
+	echo "AddGecko.sh: ERROR: không thấy ${MUSE_PREFS_SRC} (Phase 2 muse-prefs.js)." >&2
+	exit 1
+fi
+mkdir -p "${GECKOVIEW_FW_FRAMEWORKS}/defaults/pref"
+cp -f "${MUSE_PREFS_SRC}" "${GECKOVIEW_FW_FRAMEWORKS}/defaults/pref/00-muse-prefs.js"
+
 # sign the GeckoView.framework
 codesign --force --sign "${SIGN_IDENTITY}" "${GECKOVIEW_FW}"
