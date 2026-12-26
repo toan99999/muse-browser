@@ -1,38 +1,23 @@
-# Publish Prebuilt Engine — B.1 (workflow chuyên biệt, BẢN NHÁP ĐẦY ĐỦ, chưa chạy thử)
+# Publish Prebuilt Engine — Tối ưu hóa (26/12/2026): chạy trên ubuntu-latest,
+# tái dùng trực tiếp artifact `engine-export-<variant>-<ENGINE_ID>` đã được
+# đóng gói + xác minh sẵn ở cuối job `build` của build.yml.
 #
-# Chạy tay từ Actions tab -> Publish Prebuilt Engine -> Run workflow, SAU khi
-# đã có một lần build Gecko hoàn chỉnh (objdir exact-hit nằm trong Actions Cache).
-#
-# Vì sao workflow RIÊNG, không nhét export vào build.yml (phát hiện của GPT):
-# reusable workflow KHÔNG thể tự nâng quyền GITHUB_TOKEN vượt quá quyền của
-# workflow gọi nó. build-muse.yml / build-nightly.yml / build-release.yml
-# đều đặt permissions: contents: read, nên chỉ thêm contents: write vào job
-# export bên trong build.yml vẫn KHÔNG đủ. Workflow này đứng riêng và tự cấp
-# contents: write ở cấp workflow, để các lần build app thường nhật vẫn chỉ
-# có quyền đọc.
-#
-# Publish lên Published Pre-release (KHÔNG Draft — Draft ẩn với curl không xác
-# thực và làm phức tạp việc tải), tag engine-<ENGINE_ID>, gồm:
-#   gecko-prebuilt-<ENGINE_ID>.tar.zst, gecko-debug-<ENGINE_ID>.tar.zst,
-#   manifest.json, checksums.sha256
-# Tag gắn với ENGINE_ID nên không ghi đè engine cũ, không tải nhầm phiên bản.
-# Nếu tag đã tồn tại, workflow DỪNG (không ghi đè tùy tiện).
-#
-# Mặc định dry_run=true: chỉ đóng gói + kiểm tra, KHÔNG tạo release. Đặt
-# dry_run=false khi đã kiểm tra xong manifest/checksums và muốn publish thật.
-#
-# CHƯA XÁC MINH:
-#   - libarchive trên runner xcode-27 có hỗ trợ zstd (tar --zstd) hay không
-#     (export-engine.sh sẽ báo rõ nếu thất bại).
-#   - Kích thước tarball so với giới hạn 2 GiB/asset của GitHub Releases.
-#   - Repo đã bật "immutable releases" hay chưa (bật trong Settings để tag
-#     và asset không thể bị thay đổi sau khi publish).
-#   - Toàn bộ workflow này chưa chạy thử lần nào (kể cả dry-run).
+# Lợi ích so với bản cũ trên xcode-27:
+#   1. Không cần khởi tạo runner macOS, không clone Firefox submodule, không
+#      cần tải ngược 7,5 GB objdir từ Actions Cache, không chạy lại export-engine.sh.
+#   2. Thời gian chạy giảm từ ~15-25 phút (macOS) xuống vài phút (Ubuntu; chưa benchmark).
+#   3. Không bao giờ bị fail bởi lỗi "Không có objdir exact-hit trong Actions Cache"
+#      khi objdir 7,5 GB bị evict khỏi trần 10 GB cache sau khi build xong.
 name: Publish Prebuilt Engine
 
 on:
   workflow_dispatch:
     inputs:
+      run_id:
+        description: "ID của workflow run đã build engine (để trống = tự tìm run thành công mới nhất trên nhánh main có artifact engine-export)"
+        required: false
+        default: ""
+        type: string
       variant:
         description: Engine variant
         required: true
@@ -41,185 +26,239 @@ on:
         options:
           - standard
           - nojemalloc
-      build_args:
-        description: Build args (để trống = mặc định theo variant)
-        required: false
-        default: ""
-        type: string
       engine_id:
-        description: ENGINE_ID (để trống = tự tính; nếu nhập sai sẽ bị export-engine.sh chặn)
+        description: "ENGINE_ID kỳ vọng (để trống = lấy từ manifest.json trong artifact; nếu nhập sẽ đối chiếu khớp cứng)"
         required: false
         default: ""
         type: string
       dry_run:
-        description: Chỉ đóng gói + kiểm tra, không tạo release
+        description: "Chỉ tải + kiểm tra SHA-256/manifest, không tạo GitHub Release"
         required: false
         default: true
         type: boolean
 
-# Quyền ghi CHỈ có ở workflow publish chuyên biệt này (xem chú thích đầu file).
 permissions:
   contents: write
+  actions: read
+
+# Khóa publish theo variant+engine_id: hai run publish cùng engine không
+# chạy song song (tránh đua tạo tag/release).
+concurrency:
+  group: publish-engine
+  cancel-in-progress: false
 
 jobs:
   publish:
-    name: Export + publish prebuilt engine
-    runs-on: xcode-27
+    name: Verify + publish prebuilt engine from build artifact
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_RUN_ID: ${{ inputs.run_id }}
+      INPUT_VARIANT: ${{ inputs.variant }}
+      INPUT_ENGINE_ID: ${{ inputs.engine_id }}
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-
-      - name: Hash Rust toolchain for cache
-        id: rust_toolchain
-        run: echo "hash=$(rustc -Vv | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
-
-      # Cần checkout engine/firefox để export-engine.sh đọc Gecko commit
-      # và lấy default-theme/ từ source. PHẢI init TRƯỚC khi restore objdir
-      # cache: bước restore tạo sẵn thư mục engine/firefox/ (chứa
-      # obj-aarch64-apple-ios) nên git submodule update sau đó sẽ từ chối
-      # clone vào thư mục đã tồn tại và không rỗng.
-      # (Lỗi publish #1 run 47732317552: Initialize Gecko submodule fail.)
-      - name: Initialize Gecko submodule
-        run: |
-          git submodule sync -- engine/firefox
-          git submodule update --init --depth 1 engine/firefox
-
-      # Submodule trên main đang ghim ở commit cũ 6181e6b5, KHÔNG phải commit
-      # của release tag trong engine/release.txt (33d56988). Build thường
-      # chạy update-gecko.sh để checkout đúng tag nên không gặp lỗi này;
-      # publish cũng phải chạy nó, nếu không export-engine.sh chặn vì
-      # checkout local không khớp Gecko commit.
-      # (Lỗi dry-run #2 run 47734505831: Export prebuilt engine fail.)
-      - name: Update Gecko source
-        run: ./tools/development/update-gecko.sh
-
-      # Bắt buộc: nhiều patch của Reynard THÊM file header mới (ví dụ
-      # xpcom/base/MemoryPressureLevelIOS.h) mà dist/include trong objdir
-      # symlink tới. Build thường chạy apply-patches.sh nên các file này
-      # tồn tại; publish không chạy thì symlink treo và cp -RL fail.
-      # (Lỗi dry-run #3 run 47735904373: Export prebuilt engine fail.)
-      - name: Apply Gecko patches
-        run: ./tools/development/apply-patches.sh
-
-      # Khôi phục cache dependencies để probe F2 đọc được Clang bootstrap
-      # thật trong ~/.mozbuild (workflow này trước đây không restore nên
-      # probe báo "not-found"). Dùng cache/restore (chỉ đọc, KHÔNG lưu):
-      # job publish không build gì nên ~/.mozbuild của nó rỗng — dùng
-      # actions/cache@v4 sẽ lưu đè entry rỗng và làm hỏng cache của build.
-      # Key phải khớp đúng key build lưu, gồm cả ${{ runner.arch }}.
-      - name: Restore Gecko dependency cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.mozbuild
-          key: buildcache-gecko-deps-${{ inputs.variant }}-${{ runner.arch }}-${{ steps.rust_toolchain.outputs.hash }}-${{ hashFiles('engine/release.txt') }}
-
-      # build_args hash phai khop build.yml (sha256(build_args)[:16]);
-      # standard='' , nojemalloc='--disable-jemalloc' (0.25.0 bo flag sccache).
-      # Thieu thanh phan nay thi key khong bao gio exact-hit objdir build luu.
-      - name: Hash build args for cache key
-        id: build_args_hash
+      - name: Resolve source run and artifact name
+        id: locate
         run: |
           set -euo pipefail
-          if [ "${{ inputs.variant }}" = "nojemalloc" ]; then BUILD_ARGS='--disable-jemalloc'; else BUILD_ARGS=''; fi
-          hash="$(printf '%s' "$BUILD_ARGS" | shasum -a 256 | cut -c1-16)"
-          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+          python3 - <<'PYEOF'
+          import json, os, re, subprocess, sys
 
-      # Khôi phục objdir EXACT-HIT duy nhất — không dùng restore-keys partial:
-      # publish chỉ được làm từ build hoàn chỉnh, không phải partial cache.
-      - name: Restore Gecko objdir cache (exact only)
-        id: gecko_objdir
-        uses: actions/cache/restore@v4
-        with:
-          path: engine/firefox/obj-aarch64-apple-ios
-          key: gecko-objdir-${{ inputs.variant }}-${{ runner.arch }}-xcode-27.2-${{ steps.rust_toolchain.outputs.hash }}-${{ steps.build_args_hash.outputs.hash }}-${{ hashFiles('engine/release.txt', 'patches/**', 'tools/development/build-gecko.sh', 'tools/development/apply-patches.sh') }}
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ.get("INPUT_RUN_ID", "").strip()
+          variant = os.environ["INPUT_VARIANT"].strip()
+          expected_eid = os.environ.get("INPUT_ENGINE_ID", "").strip()
+          prefix = f"engine-export-{variant}-"
+          if expected_eid:
+              target_exact = f"engine-export-{variant}-{expected_eid}"
+          else:
+              target_exact = None
 
-      - name: Fail if no exact objdir cache
-        if: steps.gecko_objdir.outputs.cache-hit != 'true'
+          def gh_api(endpoint):
+              out = subprocess.check_output(["gh", "api", endpoint], text=True)
+              return json.loads(out)
+
+          # Chỉ nhận artifact từ workflow build MuSe tin cậy, không nhận
+          # tùy ý mọi workflow thành công trong repo.
+          TRUSTED_WORKFLOW_PATH = ".github/workflows/build-muse.yml"
+
+          def check_trusted(run_info):
+              if run_info.get("path") != TRUSTED_WORKFLOW_PATH:
+                  sys.exit(f"Run {run_info.get('id')} is from workflow {run_info.get('path')!r}, expected {TRUSTED_WORKFLOW_PATH!r}")
+              if run_info.get("conclusion") != "success":
+                  sys.exit(f"Run {run_info.get('id')} conclusion is {run_info.get('conclusion')!r} (must be 'success')")
+
+          chosen_run = None
+          chosen_artifact = None
+
+          if run_id:
+              if not re.fullmatch(r"[0-9]+", run_id):
+                  sys.exit(f"Invalid run_id: {run_id!r}")
+              run_info = gh_api(f"repos/{repo}/actions/runs/{run_id}")
+              check_trusted(run_info)
+              arts = gh_api(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100").get("artifacts", [])
+              matches = [
+                  a for a in arts
+                  if not a.get("expired", False)
+                  and (a["name"] == target_exact if target_exact else a["name"].startswith(prefix))
+              ]
+              if len(matches) != 1:
+                  sys.exit(f"Expected exactly 1 matching artifact in run {run_id}, found {len(matches)}: {[a['name'] for a in matches]}")
+              chosen_run = run_info
+              chosen_artifact = matches[0]
+          else:
+              runs = gh_api(f"repos/{repo}/actions/runs?branch=main&status=success&per_page=100").get("workflow_runs", [])
+              for r in runs:
+                  if r.get("path") != TRUSTED_WORKFLOW_PATH:
+                      continue
+                  arts = gh_api(f"repos/{repo}/actions/runs/{r['id']}/artifacts?per_page=100").get("artifacts", [])
+                  matches = [
+                      a for a in arts
+                      if not a.get("expired", False)
+                      and (a["name"] == target_exact if target_exact else a["name"].startswith(prefix))
+                  ]
+                  if len(matches) == 1:
+                      chosen_run = r
+                      chosen_artifact = matches[0]
+                      break
+              if not chosen_run:
+                  sys.exit(f"No recent successful run on 'main' found with non-expired artifact matching {target_exact or (prefix + '*')}")
+
+          print(f"Resolved run_id={chosen_run['id']} branch={chosen_run.get('head_branch')} sha={chosen_run.get('head_sha')} artifact={chosen_artifact['name']}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"run_id={chosen_run['id']}\n")
+              f.write(f"head_sha={chosen_run.get('head_sha', '')}\n")
+              f.write(f"artifact_name={chosen_artifact['name']}\n")
+          PYEOF
+
+      - name: Download engine-export artifact
         run: |
-          echo "::error::Không có objdir exact-hit trong Actions Cache cho variant ${{ inputs.variant }}."
-          echo "Chạy một lần build Gecko hoàn chỉnh trước (build-muse.yml), rồi chạy lại workflow này."
-          exit 1
+          set -euo pipefail
+          mkdir -p dist/engine-export
+          gh run download "${{ steps.locate.outputs.run_id }}" \
+            --repo "${{ github.repository }}" \
+            --name "${{ steps.locate.outputs.artifact_name }}" \
+            --dir dist/engine-export
 
-      # File upload qua giao diện web GitHub không giữ bit +x (mode 100644)
-      # nên export-engine.sh không chạy được bằng ./... — cấp quyền tại đây.
-      # zstd CLI: script nén .tar.zst bằng `tar -I zstd` (hoặc tar --zstd);
-      # runner xcode-27 KHÔNG có sẵn zstd dùng được (dry-run #4 fail:
-      # "tar: Couldn't open zstd"). Cài trước khi export. (Job publish
-      # của MuSe có zstd nhờ `brew install llvm` kéo theo; workflow này
-      # không có bước brew nên phải cài riêng.)
-      # Dry-run #5 (run 47740127796) vẫn fail cùng lỗi dù bước này chạy
-      # OK (11s): brew cài vào /opt/homebrew/bin nhưng thư mục đó chưa
-      # chắc đã có trong PATH của step Export — nên ghi rõ vào GITHUB_PATH
-      # để mọi step sau đều thấy, và kiểm tra ngay tại đây (fail nhanh
-      # nếu zstd thực sự không cài được).
-      - name: Install zstd for packaging
+      - name: Verify manifest, completeness, and SHA-256 checksums
+        id: verify
+        env:
+          ARTIFACT_NAME: ${{ steps.locate.outputs.artifact_name }}
         run: |
-          brew install zstd
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          command -v zstd && zstd --version
+          set -euo pipefail
+          # checksums.sha256 o ngoai tarball la ban sao cua file checksum
+          # BEN TRONG goi prebuilt (export-engine.sh dong 218-313): no liet
+          # ke cac file da giai nen, KHONG phai cac tarball. Chay
+          # sha256sum -c tai dist/engine-export se fail chac chan (GPT B1).
+          # Thu tu dung: verify tarball theo manifest truoc, giai nen
+          # prebuilt, doi chieu checksum trong == ngoai, roi sha256sum -c
+          # tai goc goi da giai nen (o duoi, sau buoc python).
+          python3 - <<'PYEOF'
+          import hashlib, json, os, sys
 
-      - name: Make export script executable
-        run: chmod +x tools/release/export-engine.sh
+          base = "dist/engine-export"
+          m = json.load(open(f"{base}/manifest.json"))
+          for k in ("engine_id", "gecko_commit", "variant", "artifacts", "completeness_checks"):
+              if k not in m:
+                  sys.exit(f"manifest.json missing key: {k}")
 
-      - name: Export prebuilt engine
-        id: export
-        run: |
-          ARGS="--variant ${{ inputs.variant }}"
-          if [ -n "${{ inputs.build_args }}" ]; then
-            ARGS="$ARGS --build-args ${{ inputs.build_args }}"
-          fi
-          if [ -n "${{ inputs.engine_id }}" ]; then
-            ARGS="$ARGS --engine-id ${{ inputs.engine_id }}"
-          fi
-          # shellcheck disable=SC2086
-          ./tools/release/export-engine.sh $ARGS
-          ENGINE_ID=$(python3 -c "import json; print(json.load(open('dist/engine-export/manifest.json'))['engine_id'])")
-          echo "engine_id=$ENGINE_ID" >> "$GITHUB_OUTPUT"
+          eid = m["engine_id"]
+          expected_eid = os.environ.get("INPUT_ENGINE_ID", "").strip()
+          if expected_eid and eid != expected_eid:
+              sys.exit(f"manifest engine_id ({eid}) != input engine_id ({expected_eid})")
+
+          variant = os.environ["INPUT_VARIANT"].strip()
+          if m["variant"] != variant:
+              sys.exit(f"manifest variant ({m['variant']}) != input variant ({variant})")
+
+          # Identity: ten artifact phai khop cung engine-export-<variant>-<eid>
+          # ke ca khi input engine_id de trong (GPT B3).
+          artifact_name = os.environ.get("ARTIFACT_NAME", "").strip()
+          expected_artifact = f"engine-export-{variant}-{eid}"
+          if artifact_name != expected_artifact:
+              sys.exit(f"artifact name ({artifact_name!r}) != expected ({expected_artifact!r})")
+
+          checks = m["completeness_checks"]
+          if checks.get("dist_bin_stripped") is not False:
+              sys.exit(f"completeness_checks.dist_bin_stripped must be False, got {checks.get('dist_bin_stripped')!r}")
+          for k in ("xul_present", "errorlist_h_present", "default_theme_included"):
+              if checks.get(k) is not True:
+                  sys.exit(f"completeness_checks.{k} must be True, got {checks.get(k)!r}")
+          for k in ("header_count", "dylib_count"):
+              if not isinstance(checks.get(k), int) or checks[k] <= 0:
+                  sys.exit(f"completeness_checks.{k} must be > 0, got {checks.get(k)!r}")
+
+          for fname in (f"gecko-prebuilt-{eid}.tar.zst", f"gecko-debug-{eid}.tar.zst"):
+              fpath = f"{base}/{fname}"
+              if not os.path.isfile(fpath):
+                  sys.exit(f"Missing required artifact file: {fpath}")
+              entry = m["artifacts"].get(fname)
+              if not entry:
+                  sys.exit(f"manifest['artifacts'] missing entry for {fname}")
+              h = hashlib.sha256()
+              with open(fpath, "rb") as fp:
+                  for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+                      h.update(chunk)
+              digest = h.hexdigest()
+              sz = os.path.getsize(fpath)
+              if digest != entry["sha256"] or sz != entry["size_bytes"]:
+                  sys.exit(f"Verification mismatch on {fname}: sha256={digest} (want {entry['sha256']}), size={sz} (want {entry['size_bytes']})")
+              if sz >= 2 * 1024 * 1024 * 1024:
+                  sys.exit(f"{fname} is {sz} bytes, at/over the 2 GiB GitHub release asset limit")
+              print(f"Verified {fname}: {sz} bytes, sha256={digest}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"engine_id={eid}\n")
+              out.write(f"gecko_commit={m['gecko_commit']}\n")
+          PYEOF
+          ENGINE_ID="$(python3 -c "import json; print(json.load(open('dist/engine-export/manifest.json'))['engine_id'])")"
+          command -v zstd >/dev/null 2>&1 || { sudo apt-get update -qq && sudo apt-get install -y -qq zstd; }
+          rm -rf dist/engine-export-extracted
+          mkdir -p dist/engine-export-extracted
+          zstd -dc "dist/engine-export/gecko-prebuilt-${ENGINE_ID}.tar.zst" | tar --no-same-owner -xf - -C dist/engine-export-extracted
+          test -d "dist/engine-export-extracted/gecko-prebuilt-${ENGINE_ID}"
+          cmp "dist/engine-export/checksums.sha256" "dist/engine-export-extracted/gecko-prebuilt-${ENGINE_ID}/checksums.sha256"
+          (cd "dist/engine-export-extracted/gecko-prebuilt-${ENGINE_ID}" && sha256sum -c checksums.sha256 >/dev/null)
+          echo "Inner checksums.sha256 verified inside extracted prebuilt package."
 
       - name: Check release tag does not exist yet
         if: ${{ !inputs.dry_run }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ENGINE_ID: ${{ steps.verify.outputs.engine_id }}
         run: |
-          if gh release view "engine-${{ steps.export.outputs.engine_id }}" >/dev/null 2>&1; then
-            echo "::error::Tag engine-${{ steps.export.outputs.engine_id }} đã tồn tại — không ghi đè. Kiểm tra lại ENGINE_ID hoặc dùng engine đã publish."
+          set -euo pipefail
+          # Kiem tra ca Git tag refs/tags/engine-* (khong chi release):
+          # chi HTTP 404 moi duoc coi la chua ton tai, loi API khac dung.
+          if gh api "repos/${{ github.repository }}/git/ref/tags/engine-${ENGINE_ID}" >/dev/null 2>/tmp/tag-check.err; then
+            echo "::error::Tag engine-${ENGINE_ID} đã tồn tại — không ghi đè."
+            exit 1
+          fi
+          if ! grep -qi "HTTP 404" /tmp/tag-check.err; then
+            echo "::error::Không kiểm tra được tag engine-${ENGINE_ID} (lỗi API khác 404):" >&2
+            cat /tmp/tag-check.err >&2
+            exit 1
+          fi
+          if gh release view "engine-${ENGINE_ID}" --repo "${{ github.repository }}" >/dev/null 2>/tmp/release-check.err; then
+            echo "::error::Release engine-${ENGINE_ID} đã tồn tại — không ghi đè."
+            exit 1
+          fi
+          if ! grep -qiE "release not found|HTTP 404" /tmp/release-check.err; then
+            echo "::error::Không kiểm tra được release engine-${ENGINE_ID} (lỗi khác not-found):" >&2
+            cat /tmp/release-check.err >&2
             exit 1
           fi
 
-      # Published Pre-release (KHÔNG Draft). Asset < 2 GiB mỗi file.
-      # GH_TOKEN: gh CLI cần token để gọi API (publish #9 fail exit 4 vì
-      # thiếu GH_TOKEN — workflow MuSe có env này nên publish được; bước
-      # check tag phía trên cũng cần token, nếu không nó fail-open và
-      # tưởng như release chưa tồn tại).
       - name: Create Published Pre-release with engine assets
         if: ${{ !inputs.dry_run }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "engine-${{ steps.export.outputs.engine_id }}" \
+          gh release create "engine-${{ steps.verify.outputs.engine_id }}" \
             --repo "${{ github.repository }}" \
+            --target "${{ steps.locate.outputs.head_sha }}" \
             --prerelease \
-            --title "Prebuilt Engine ${{ steps.export.outputs.engine_id }} (MuSe, ${{ inputs.variant }})" \
-            --notes "Prebuilt Gecko engine cho MuSe 0.25.0 (Firefox 162.0, variant ${{ inputs.variant }}). Xem manifest.json trong release để đối chiếu Gecko commit, patch set, cấu hình và toolchain. Không dùng làm release cho người dùng — chỉ để workflow build app tải về." \
-            "dist/engine-export/gecko-prebuilt-${{ steps.export.outputs.engine_id }}.tar.zst" \
-            "dist/engine-export/gecko-debug-${{ steps.export.outputs.engine_id }}.tar.zst" \
+            --title "Prebuilt Engine ${{ steps.verify.outputs.engine_id }} (MuSe, ${{ inputs.variant }})" \
+            --notes "Prebuilt Gecko engine (variant ${{ inputs.variant }}, Gecko commit ${{ steps.verify.outputs.gecko_commit }}, exported from run ${{ steps.locate.outputs.run_id }} @ ${{ steps.locate.outputs.head_sha }}). Xem manifest.json để đối chiếu cấu hình và checksums.sha256." \
+            "dist/engine-export/gecko-prebuilt-${{ steps.verify.outputs.engine_id }}.tar.zst" \
+            "dist/engine-export/gecko-debug-${{ steps.verify.outputs.engine_id }}.tar.zst" \
             "dist/engine-export/manifest.json" \
             "dist/engine-export/checksums.sha256"
-
-      - name: Upload export output as artifact (always, incl. dry-run)
-        uses: actions/upload-artifact@v4
-        with:
-          name: engine-export-${{ steps.export.outputs.engine_id }}
-          path: dist/engine-export/
-          if-no-files-found: error

@@ -1,13 +1,13 @@
 # Muse: build only the TrollStore .tipa (iOS 14 - 16.6.1, 17.0)
 # Run from Actions tab -> Build Muse (TrollStore) -> Run workflow
-# Result: artifact Muse-TrollStore.tipa, install with TrollStore on iOS 17.0
+# Result: artifact Muse-TrollStore.tipa, install with TrollStore on iOS 16.6 / 17.0
 name: Build Muse (TrollStore)
 
 on:
   workflow_dispatch:
     inputs:
       build_mode:
-        description: "Build mode: auto (default — try prebuilt, fall back to full Gecko build), app-only (require a verified prebuilt; fail instead of falling back), engine-only (compile/resume the engine; skip app packaging)"
+        description: "Build mode: auto (default — app-only when a complete prebuilt release exists, full Gecko build when it does not; fail-hard if a found prebuilt cannot be downloaded/verified), app-only (require a verified prebuilt; fail instead of falling back), engine-only (compile/resume the engine; skip app packaging)"
         required: false
         default: auto
         type: choice
@@ -21,17 +21,17 @@ on:
         default: false
         type: boolean
       strip_gecko_symbols:
-        description: "Strip local symbols (-x) from Gecko binaries in AddGecko.sh (default ON since Phase 1A+T6 acceptance 2026-12-13; uncheck for an unstripped build)"
+        description: "LOCKED OFF on MuSe (2026-12-26): strip causes ~15s crash on device; keep unchecked (false)"
         required: false
-        default: true
+        default: false
         type: boolean
       strip_gecko_allowlist:
-        description: "Space-separated Gecko binaries to strip with -x when strip_gecko_symbols=true (default: T6 list — XUL + 4 dylibs)"
+        description: "Unused on MuSe (strip is locked off)"
         required: false
-        default: 'XUL libGLESv2.dylib libgkcodecs.dylib libmozavcodec.dylib libmozinference.dylib'
+        default: 'XUL'
         type: string
       engine_source_repo:
-        description: "T3-X: repository holding the prebuilt engine release (e.g. toan99999/muse-browser). Empty = this repository."
+        description: "T3-X: repository holding the prebuilt engine release. Empty = vars.ENGINE_SOURCE_REPO, else toan99999/chatgpt-browser (MuSe keeps no prebuilt of its own)."
         required: false
         default: ''
         type: string
@@ -43,9 +43,9 @@ on:
         options:
           - cold-only
           - auto
-  # keep-warm — scheduled cache-hit build twice a week (Sun & Wed 03:00 UTC) so the Gecko objdir/sccache caches stay warm; free on public repos.
-  schedule:
-    - cron: '0 3 * * 0,3'
+  # ĐÃ TẮT schedule keep-warm (26/12/2026): khi có prebuilt thì các bước restore
+  # objdir/gecko-deps đều bị skip nên cron không hề gia hạn TTL cache mà chỉ tốn
+  # ~15 phút macOS vô ích (hoặc tự kích hoạt full build 5h nếu thiếu prebuilt).
   push:
     branches: [main]
     paths:
@@ -75,11 +75,13 @@ jobs:
       build_normal_ipa: false
       build_trollstore_tipa: true
       build_jailbroken_ipa: false
-      # P2: push/schedule khong co inputs -> `||` tra ve mac dinh (auto /
-      # false / ''), khong ghi de default cua build.yml.
       build_mode: ${{ inputs.build_mode || 'auto' }}
       build_omnijar: ${{ inputs.build_omnijar || false }}
-      strip_gecko_symbols: ${{ inputs.strip_gecko_symbols || false }}
-      strip_gecko_allowlist: ${{ inputs.strip_gecko_allowlist || 'XUL' }}
-      engine_source_repo: ${{ inputs.engine_source_repo || '' }}
-      seed_mode: ${{ inputs.seed_mode || (github.event_name == 'schedule' && 'auto' || 'cold-only') }}
+      # Quy tắc cứng MuSe (26/12/2026): khóa chết strip_gecko_symbols = false
+      # kể cả khi ai đó lỡ tick trên giao diện workflow_dispatch.
+      strip_gecko_symbols: false
+      strip_gecko_allowlist: 'XUL'
+      # Cho phép cấu hình Repository Variable ENGINE_SOURCE_REPO (trỏ sang repo
+      # anh em giữ prebuilt) để push / auto tự lấy đúng nguồn mà không cần nhập tay.
+      engine_source_repo: ${{ inputs.engine_source_repo || vars.ENGINE_SOURCE_REPO || 'toan99999/chatgpt-browser' }}
+      seed_mode: ${{ inputs.seed_mode || 'cold-only' }}

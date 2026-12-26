@@ -43,7 +43,7 @@ on:
         default: 'XUL'
         type: string
       build_mode:
-        description: "Build mode: auto (try prebuilt, fall back to full Gecko build), app-only (require a verified prebuilt; fail instead of falling back), engine-only (compile/resume the engine; skip app packaging)"
+        description: "Build mode: auto (app-only when a complete prebuilt release exists, full Gecko build when it does not; fail-hard if a found prebuilt cannot be downloaded/verified), app-only (require a verified prebuilt; fail instead of falling back), engine-only (compile/resume the engine; skip app packaging)"
         required: false
         default: auto
         type: string
@@ -78,6 +78,7 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       should_build: ${{ steps.matrix.outputs.should_build }}
       engine_map: ${{ steps.resolve.outputs.engine_map }}
+      all_prebuilt_found: ${{ steps.resolve.outputs.all_prebuilt_found }}
       engine_source_repo: ${{ steps.resolve.outputs.engine_source_repo }}
       checkout_sha: ${{ steps.checkout.outputs.checkout_sha }}
     steps:
@@ -176,16 +177,42 @@ jobs:
               if not engine_id:
                   raise SystemExit(f"no ENGINE_ID for {variant}")
               # Published Pre-release: doc duoc voi contents: read (repo public).
+              # Phase 1 (GPT B2): release ton tai chua du — chi coi la co
+              # prebuilt khi khong phai draft va du asset bat buoc da upload
+              # xong (size > 0). Chinh sach auto: khong co release/asset du
+              # -> fallback full build; da chon prebuilt ma download/verify
+              # loi -> fail-hard o job app-only, khong fallback. Loi
+              # auth/network khac 404 -> dung ngay tai resolve, khong am
+              # tham full build 5h vi loi tam thoi.
               view = subprocess.run(
                   ["gh", "release", "view", f"engine-{engine_id}",
-                   "--repo", source_repo, "--json", "tagName"],
+                   "--repo", source_repo, "--json", "tagName,isDraft,assets"],
                   capture_output=True, text=True)
+              if view.returncode != 0:
+                  err = (view.stderr or "") + (view.stdout or "")
+                  if "release not found" in err.lower() or "http 404" in err.lower():
+                      found = False
+                      print(f"{variant}: engine_id={engine_id} prebuilt_found=False (no release engine-{engine_id} in {source_repo})")
+                  else:
+                      print(view.stdout)
+                      print(view.stderr, file=sys.stderr)
+                      raise SystemExit(f"gh release view failed for engine-{engine_id} in {source_repo} (not a 404; refusing to guess prebuilt state)")
+              else:
+                  rel = json.loads(view.stdout)
+                  assets = {a.get("name"): a for a in rel.get("assets", [])}
+                  required = [f"gecko-prebuilt-{engine_id}.tar.zst", "manifest.json", "checksums.sha256"]
+                  missing = [n for n in required
+                             if assets.get(n, {}).get("state") != "uploaded"
+                             or not assets.get(n, {}).get("size")]
+                  found = (not rel.get("isDraft")) and not missing
+                  print(f"{variant}: engine_id={engine_id} prebuilt_found={found} draft={rel.get('isDraft')} missing_assets={missing} (source repo {source_repo})")
               result[variant] = {
                   "engine_id": engine_id,
-                  "prebuilt_found": view.returncode == 0,
+                  "prebuilt_found": found,
               }
-              print(f"{variant}: engine_id={engine_id} prebuilt_found={view.returncode == 0} (source repo {source_repo})")
+          all_found = bool(result) and all(v["prebuilt_found"] for v in result.values())
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"all_prebuilt_found={'true' if all_found else 'false'}\n")
               f.write("engine_map<<EOF\n")
               f.write(json.dumps(result))
               f.write("\nEOF\n")
@@ -201,7 +228,7 @@ jobs:
   # khoa) vi no tuyet doi khong ghi cache engine.
   build:
     needs: [resolve]
-    if: ${{ needs.resolve.outputs.should_build == 'true' && inputs.build_mode != 'app-only' }}
+    if: ${{ needs.resolve.outputs.should_build == 'true' && inputs.build_mode != 'app-only' && !(inputs.build_mode == 'auto' && needs.resolve.outputs.all_prebuilt_found == 'true') }}
     name: "${{ matrix.variant == 'standard' && 'Build Standard / TrollStore' || 'Build Jailbroken' }}"
     # ChatGPT 2026-11-14: back on macos-26 arm64 (3 vCPU / 7 GB) to reuse
     # run #11's warm sccache — same host arch, same compiler/rustc, so its
@@ -340,16 +367,17 @@ jobs:
             echo "Prebuilt XUL is not an iOS-device binary (LC_BUILD_VERSION platform=${XUL_PLATFORM:-unknown}, want 2)" >&2
             exit 1
           fi
-          test -z "$(find engine-prebuilt/dist -type l ! -exec test -e {} \; -print -quit)"
+          broken_links="$(find -L engine-prebuilt/dist -type l -print -quit)" || { echo "::error::find -L failed while checking for broken symlinks in engine-prebuilt/dist" >&2; exit 1; }
+          if [ -n "$broken_links" ]; then echo "::error::Broken symlink in prebuilt dist: $broken_links" >&2; exit 1; fi
           test -n "$(find engine-prebuilt/dist/include -name 'ErrorList.h' -print -quit)"
           echo "GECKO_DIST_OVERRIDE=${GITHUB_WORKSPACE}/engine-prebuilt/dist" >> "$GITHUB_ENV"
           echo "prebuilt_ok=true" >> "$GITHUB_OUTPUT"
 
       - name: Install build dependencies
         if: steps.prebuilt.outputs.prebuilt_ok != 'true'
-        # C.1 — GIỮ brew llvm/cbindgen ở đây. Chỉ bỏ khi A.2 chứng minh
-        # --enable-bootstrap đã cung cấp đủ công cụ trong ~/.mozbuild
-        # (CHƯA XÁC MINH, A.2 chưa xong) — chưa bỏ.
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           brew install python@3.14 zstd
           echo "$(brew --prefix python@3.14)/libexec/bin" >> "$GITHUB_PATH"
@@ -1117,7 +1145,7 @@ jobs:
 
       - name: Restore Gecko objdir cache
         id: gecko_objdir
-        if: steps.prebuilt.outputs.prebuilt_ok != 'true'
+        if: steps.prebuilt.outputs.prebuilt_ok != 'true' && inputs.seed_mode != 'cold-only'
         continue-on-error: true
         uses: actions/cache/restore@v4
         with:
@@ -1358,7 +1386,10 @@ jobs:
 
       - name: Install packaging dependencies
         if: inputs.build_mode != 'engine-only'
-        run: brew install ldid
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: command -v ldid >/dev/null 2>&1 || brew install ldid
 
       # B.6 (opt-in, mặc định tắt — bổ sung khi tổng hợp gói; track ChatGPT
       # thiếu step này nên stage-omnijar.py không bao giờ chạy trong CI).
@@ -1372,14 +1403,19 @@ jobs:
         if: ${{ inputs.build_omnijar && inputs.build_mode != 'engine-only' }}
         run: |
           set -euo pipefail
+          # stage-omnijar.py chi nhan --prebuilt-dir XOR --objdir + --output
+          # bat buoc (doi chieu argparse that tai 0c33e09, GPT B4).
           if [ "${{ steps.prebuilt.outputs.prebuilt_ok }}" = "true" ]; then
-            python3 tools/release/stage-omnijar.py --prebuilt-dir engine-prebuilt --mozpack-dir engine-prebuilt/mozpack-tools --pack
+            STAGED_OMNI="${GITHUB_WORKSPACE}/engine-prebuilt/dist/omni.ja"
+            python3 tools/release/stage-omnijar.py --prebuilt-dir engine-prebuilt --output "$STAGED_OMNI"
           else
-            python3 tools/release/stage-omnijar.py --dist-dir engine/firefox/obj-aarch64-apple-ios/dist --gecko-dir engine/firefox --pack
+            STAGED_OMNI="${GITHUB_WORKSPACE}/engine/firefox/obj-aarch64-apple-ios/dist/omni.ja"
+            python3 tools/release/stage-omnijar.py --objdir engine/firefox/obj-aarch64-apple-ios --output "$STAGED_OMNI"
           fi
-          # U12: stage thanh cong moi bat flag cho AddGecko (Xcode build phase
-          # doc env tu xcodebuild); build_omnijar=false thi flag o 0.
+          test -s "$STAGED_OMNI"
+          # U12 + fix lệch biến với AddGecko.sh: xuất cả OMNIJA_ENABLED và OMNIJA_PATH.
           echo "OMNIJA_ENABLED=1" >> "$GITHUB_ENV"
+          echo "OMNIJA_PATH=${STAGED_OMNI}" >> "$GITHUB_ENV"
 
       # P2 (kinh nghiem P1 — publish-engine.yml lam tuong tu): file upload
       # qua web GitHub mat bit +x; build-app.sh/create-ipa.sh goi bang ./...
@@ -1513,7 +1549,7 @@ jobs:
 
   build-app-only:
     needs: [resolve]
-    if: ${{ needs.resolve.outputs.should_build == 'true' && inputs.build_mode == 'app-only' }}
+    if: ${{ needs.resolve.outputs.should_build == 'true' && (inputs.build_mode == 'app-only' || (inputs.build_mode == 'auto' && needs.resolve.outputs.all_prebuilt_found == 'true')) }}
     name: "App-only ${{ matrix.variant == 'standard' && 'Build Standard / TrollStore' || 'Build Jailbroken' }}"
     runs-on: xcode-27
     timeout-minutes: 30
@@ -1625,7 +1661,8 @@ jobs:
             echo "Prebuilt XUL is not an iOS-device binary (LC_BUILD_VERSION platform=${XUL_PLATFORM:-unknown}, want 2)" >&2
             exit 1
           fi
-          test -z "$(find engine-prebuilt/dist -type l ! -exec test -e {} \; -print -quit)"
+          broken_links="$(find -L engine-prebuilt/dist -type l -print -quit)" || { echo "::error::find -L failed while checking for broken symlinks in engine-prebuilt/dist" >&2; exit 1; }
+          if [ -n "$broken_links" ]; then echo "::error::Broken symlink in prebuilt dist: $broken_links" >&2; exit 1; fi
           test -n "$(find engine-prebuilt/dist/include -name 'ErrorList.h' -print -quit)"
           echo "GECKO_DIST_OVERRIDE=${GITHUB_WORKSPACE}/engine-prebuilt/dist" >> "$GITHUB_ENV"
           echo "prebuilt_ok=true" >> "$GITHUB_OUTPUT"
@@ -1643,11 +1680,13 @@ jobs:
         id: rust_toolchain
         run: echo "hash=$(rustc -Vv | shasum -a 256 | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
-      # Read-only restore: job nay chay song song, tuyet doi khong duoc
-      # ghi cache (actions/cache@v4 tu save o post-job khi miss).
+      # Dùng actions/cache@v4 (thay vì cache/restore) cho app-deps (~40 MB,
+      # không ảnh hưởng quota 10 GB của engine; cache GitHub là write-once
+      # immutable nên chạy song song vẫn an toàn, tránh miss vĩnh viễn khiến
+      # mọi run app-only đều phải cargo build lại idevice/ring mất ~3 phút).
       - name: Restore third-party dependencies cache
         id: deps_cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache@v4
         with:
           path: |
             browser/Reynard/ThirdParty/idevice/libidevice_ffi.a
@@ -1685,7 +1724,10 @@ jobs:
           done
 
       - name: Install packaging dependencies
-        run: brew install ldid
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: command -v ldid >/dev/null 2>&1 || brew install ldid
 
       # B.6 (opt-in): prebuilt da chac chan co o day nen chi can nhanh nay.
       - name: Stage omni.ja (B.6 trial)
@@ -1693,9 +1735,12 @@ jobs:
         if: ${{ inputs.build_omnijar }}
         run: |
           set -euo pipefail
-          python3 tools/release/stage-omnijar.py --prebuilt-dir engine-prebuilt --mozpack-dir engine-prebuilt/mozpack-tools --pack
-          # U12: stage thanh cong moi bat flag cho AddGecko (xem ghi chu job build).
+          STAGED_OMNI="${GITHUB_WORKSPACE}/engine-prebuilt/dist/omni.ja"
+          python3 tools/release/stage-omnijar.py --prebuilt-dir engine-prebuilt --output "$STAGED_OMNI"
+          test -s "$STAGED_OMNI"
+          # U12 + fix lệch biến với AddGecko.sh: xuất cả OMNIJA_ENABLED và OMNIJA_PATH.
           echo "OMNIJA_ENABLED=1" >> "$GITHUB_ENV"
+          echo "OMNIJA_PATH=${STAGED_OMNI}" >> "$GITHUB_ENV"
 
       # P2 (kinh nghiem P1 — publish-engine.yml lam tuong tu): file upload
       # qua web GitHub mat bit +x; build-app.sh/create-ipa.sh goi bang ./...
