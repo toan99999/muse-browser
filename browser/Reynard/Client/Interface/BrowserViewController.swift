@@ -227,7 +227,16 @@ final class BrowserViewController: UIViewController {
     
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        // Muse opt3test: match the LaunchScreen / muse.ai background
+        // (light #FCFCFC, dark #111112) so cold start does not flash
+        // white in dark mode before Gecko paints its first frame.
+        let museBackground = UIColor { traitCollection in
+            traitCollection.userInterfaceStyle == .dark
+                ? UIColor(red: 17.0 / 255.0, green: 17.0 / 255.0, blue: 18.0 / 255.0, alpha: 1)
+                : UIColor(red: 252.0 / 255.0, green: 252.0 / 255.0, blue: 252.0 / 255.0, alpha: 1)
+        }
+        view.backgroundColor = museBackground
+        contentView.backgroundColor = museBackground
         
         if sidebarCoordinator.installHostIfNeeded() {
             startup = nil
